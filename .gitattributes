@@ -1,0 +1,50 @@
+# =============================================================================
+# Lead Generator - line endings and binary handling
+# =============================================================================
+# This machine has core.autocrlf=true, so without the rules below git would
+# check shell scripts out with CRLF endings. A CRLF `#!/bin/sh` line makes Linux
+# report "no such file or directory" for the interpreter, which would break
+# `docker compose up` on the server with an error that points nowhere near the
+# real cause. Pinning eol here makes the checkout correct on every machine
+# regardless of anyone's local git config.
+# =============================================================================
+
+# Normalise everything to LF inside the repository; let git decide the working
+# copy unless a rule below overrides it.
+* text=auto
+
+# --- Must stay LF (consumed by Linux / the container) ------------------------
+*.sh              text eol=lf
+scripts/docker-entrypoint.sh text eol=lf
+Dockerfile        text eol=lf
+.dockerignore     text eol=lf
+*.yaml            text eol=lf
+*.yml             text eol=lf
+
+# --- Windows-native tooling --------------------------------------------------
+*.ps1             text eol=crlf
+*.cmd             text eol=crlf
+*.bat             text eol=crlf
+
+# --- Source (LF everywhere; keeps diffs clean across the two machines) -------
+*.py              text eol=lf
+*.js              text eol=lf
+*.mjs             text eol=lf
+*.json            text eol=lf
+*.html            text eol=lf
+*.css             text eol=lf
+*.md              text eol=lf
+*.csv             text eol=lf
+*.ini             text eol=lf
+*.toml            text eol=lf
+
+# --- Binary: never touch, never diff as text ---------------------------------
+*.gz              binary
+*.zip             binary
+*.png             binary
+*.jpg             binary
+*.jpeg            binary
+*.ico             binary
+*.xlsx            binary
+*.db              binary
+*.pdf             binary

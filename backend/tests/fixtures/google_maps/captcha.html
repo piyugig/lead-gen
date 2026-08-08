@@ -1,0 +1,14 @@
+<!-- An anti-bot interstitial. detect_block() classifies this as "captcha" from
+     the text signatures, and the provider raises CaptchaDetectedError *after*
+     any leads found before it, so the job becomes PARTIAL. There is no results
+     feed, so parse_snapshot returns []. -->
+<html>
+  <head><title>https://www.google.com/sorry/index</title></head>
+  <body>
+    <div id="recaptcha">
+      <h1>Our systems have detected unusual traffic from your computer network.</h1>
+      <p>This page checks to see if it's really you sending the requests, and not a robot.</p>
+      <form action="/sorry/index" method="get"></form>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,394 @@
+# =============================================================================
+# Lead Generator - Base Configuration
+# =============================================================================
+# This file holds every non-secret default for the application.
+#
+# Precedence (highest wins):
+#   1. Process environment variables   (LG_SERVER__PORT=9000)
+#   2. .env file at the project root
+#   3. config/<environment>.yaml       (e.g. config/production.yaml)
+#   4. config/default.yaml             (this file)
+#
+# Nested values map to environment variables with a "__" delimiter and the
+# "LG_" prefix, e.g.  logging.level  ->  LG_LOGGING__LEVEL
+#
+# Relative paths are resolved against the project root (the folder containing
+# this "config" directory). Never put secrets in this file; use .env.
+# =============================================================================
+
+app:
+  name: "Lead Generator"
+  version: "0.1.0"
+  # development | production | test
+  environment: "development"
+  debug: true
+
+server:
+  # Bind to loopback only. This is a LOCAL tool; it must never be reachable
+  # from the network without a deliberate configuration change.
+  host: "127.0.0.1"
+  port: 8000
+  reload: true
+  # Origins allowed to call the API. The Chrome extension's real origin is
+  # chrome-extension://<32-char-id>, which is matched by cors_origin_regex
+  # below because the id is not known until the extension is loaded.
+  cors_origins: []
+  cors_origin_regex: "^chrome-extension://[a-p]{32}$"
+  # Seconds granted to in-flight work when the server is shutting down.
+  graceful_shutdown_timeout: 10.0
+
+paths:
+  # All runtime artefacts live under data/ and are git-ignored.
+  data_dir: "data"
+  log_dir: "data/logs"
+  export_dir: "data/exports"
+
+logging:
+  # DEBUG | INFO | WARNING | ERROR | CRITICAL
+  level: "INFO"
+  # text | json
+  console_format: "text"
+  file_format: "json"
+  console_enabled: true
+  file_enabled: true
+  # Colourise the console when attached to a TTY.
+  color: true
+  app_log_file: "app.log"
+  error_log_file: "error.log"
+  # 10 MB per file, keep 5 rotations.
+  max_bytes: 10485760
+  backup_count: 5
+  # Log an entry for every HTTP request/response.
+  log_requests: true
+  # Paths excluded from request logging to stop the extension's health polling
+  # from drowning the log file.
+  quiet_paths:
+    - "/api/v1/health"
+
+database:
+  # Relative sqlite paths are resolved against the project root.
+  url: "sqlite+aiosqlite:///data/leads.db"
+  echo: false
+  # Milliseconds SQLite will wait on a locked database before erroring. SQLite
+  # allows one writer at a time, and since P4.2 several jobs run at once -- each
+  # with lead_enrichment_concurrency workers upserting leads plus a progress
+  # ticker -- so a writer now queues behind others routinely. 15s is the wait
+  # before that queue becomes an error; a lead whose upsert errors is logged and
+  # dropped, so this budget is what keeps parallel jobs lossless.
+  busy_timeout_ms: 15000
+  # Write-Ahead Logging lets /results read while a scrape job writes.
+  enable_wal: true
+
+scraping:
+  # Run Chromium without a visible window. Set false to watch a scrape happen,
+  # which is invaluable when a selector breaks.
+  headless: true
+  # Milliseconds before a page navigation or an element wait is abandoned.
+  navigation_timeout_ms: 30000
+  # The region a national phone number is assumed to belong to, digits only.
+  # Jaipur dentists list "98765 43210"; this makes that "+919876543210".
+  default_country_code: "91"
+  # Browser locale, sent as Accept-Language and used by the site's own i18n.
+  locale: "en-IN"
+  # A realistic desktop user agent. A headless-looking UA is the fastest way to
+  # get served a CAPTCHA.
+  user_agent: >-
+    Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
+    (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36
+  viewport_width: 1366
+  viewport_height: 900
+  # How many times to scroll a results feed to load more entries, and how long
+  # to wait after each scroll for the new entries to render.
+  max_scrolls: 20
+  scroll_settle_ms: 1200
+  # The default number of results per search when the request does not specify
+  # one. Not a ceiling -- a request may ask for more, and there is no server cap.
+  default_max_results: 50
+  # Open a result's detail page to fill a phone the list card didn't show. Only
+  # phone-less results are fetched, up to detail_fetch_max per search (bounds time
+  # and request volume). Set enabled=false to scrape from the list feed only.
+  detail_fetch_enabled: true
+  detail_fetch_max: 60
+
+  # --- Anti-detection (stealth) ---
+  # Master switch. When on, the curated launch flags below, a coherent timezone,
+  # and a navigator.webdriver patch are applied at context creation.
+  stealth_enabled: true
+  # Browser timezone, kept coherent with `locale` above (a mismatch is a signal).
+  timezone_id: "Asia/Kolkata"
+  # Chromium launch flags applied under stealth. Deliberately excludes
+  # --no-sandbox and --disable-web-security, which weaken local security.
+  launch_args:
+    - "--disable-blink-features=AutomationControlled"
+    - "--disable-dev-shm-usage"
+    - "--mute-audio"
+    - "--force-color-profile=srgb"
+
+  # --- Resource blocking ---
+  # Abort non-essential requests for a faster, lighter, politer scrape. Blocking
+  # is by request category (below), never by hardcoded domain.
+  block_resources: true
+  # Playwright request categories to abort. Add "stylesheet" too if no provider
+  # depends on computed layout.
+  blocked_resource_types:
+    - "image"
+    - "media"
+    - "font"
+  # The configurable analytics/trackers "category": abort any request whose URL
+  # contains one of these substrings. Add e.g. "google-analytics",
+  # "doubleclick" here -- in config, never in code. Empty by default.
+  blocked_url_keywords: []
+
+  # --- Waiting / stability ---
+  # A dynamic list is "settled" once its item count is unchanged for this long;
+  # this deterministic signal replaces a fixed post-scroll sleep.
+  stability_window_ms: 700
+  # How often to sample the item count while waiting for it to settle.
+  stability_poll_ms: 150
+  # Overall ceiling on waiting for a list to settle.
+  stability_timeout_ms: 8000
+  # Cap on the optional networkidle wait, which ad-heavy pages never reach.
+  networkidle_timeout_ms: 3000
+
+  # --- Pagination guardrails ---
+  # Hard cap on pagination steps (scrolls or clicks); infinite scrolling is
+  # never assumed, so every strategy terminates.
+  max_pagination_steps: 60
+  # Stop after this many consecutive steps with unchanged content -- the feed
+  # has stopped growing.
+  max_no_progress_steps: 3
+  # Overall wall-clock ceiling on a single paginated scrape, in seconds.
+  max_pagination_time_s: 120.0
+
+  # --- Retry / backoff ---
+  # The provider's retry schedule for the idempotent initial navigation only
+  # (never mid-stream, which would double-scrape). Only transient engine errors
+  # -- a timeout or a browser failure -- are retried; a parse or CAPTCHA error
+  # never is. The container turns these into the RetryPolicy every provider gets.
+  retry_max_attempts: 3
+  retry_base_delay_s: 0.5
+  retry_max_delay_s: 30.0
+  retry_multiplier: 2.0
+  retry_jitter: 0.2
+
+# =============================================================================
+# Website enrichment (Step 4): fetch each lead's website for contact emails.
+# =============================================================================
+enrichment:
+  # Master switch: when false, enrichment is skipped and leads stay NEW.
+  enabled: true
+  # Per-request timeout when fetching a business website, in milliseconds.
+  request_timeout_ms: 10000
+  # A coherent desktop User-Agent, its own knob (separate from the stealth
+  # scraper's) so business sites serve the plain crawler ordinary content.
+  user_agent: >-
+    Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
+    (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36
+  # The most emails to keep per lead, after de-duplication.
+  max_emails_per_lead: 10
+  # Junk address fragments (placeholder domains, page-builders, trackers), matched
+  # case-insensitively anywhere in an address. Asset filenames like "logo@2x.png"
+  # are dropped structurally by the filter and need no entry here.
+  email_denylist:
+    - "example.com"
+    - "example.org"
+    - "yourdomain"
+    - "yourcompany"
+    - "domain.com"
+    - "sentry"
+    - "wixpress.com"
+    - "@2x"
+    - "@3x"
+  # Ask each site's robots.txt before fetching and honour a disallow (polite when
+  # visiting third-party business sites).
+  respect_robots: true
+  # Contact/about pages to fetch beyond the homepage; 0 = homepage only.
+  max_contact_pages: 3
+  # Link markers (matched case-insensitively in the URL path or anchor text) that
+  # flag a page worth following for a contact address.
+  contact_link_keywords:
+    - "contact"
+    - "about"
+    - "reach"
+    - "impressum"
+  # Retry/backoff for the idempotent homepage fetch (sub-pages are best-effort and
+  # not retried). Only transient failures are retried.
+  retry_max_attempts: 3
+  retry_base_delay_s: 0.5
+  retry_max_delay_s: 10.0
+  retry_multiplier: 2.0
+  retry_jitter: 0.2
+
+# =============================================================================
+# Asynchronous search jobs (Step 5): the in-process job runner.
+# =============================================================================
+jobs:
+  # How many jobs execute at once across all tenants. More than one so a single
+  # long expanding sweep (up to max_area_time_budget_s below) cannot block every
+  # other user; bounded because parallel jobs multiply SQLite writes and memory.
+  max_concurrent_jobs: 3
+  # How many of those slots ONE owner may hold -- what stops a single tenant
+  # filling the pool. At 1, a single-user deployment still runs one job at a time,
+  # exactly as before. The global cap above always wins if this is set higher.
+  max_concurrent_jobs_per_owner: 1
+  # Scrapes that drive the browser, at once, across all jobs. One: they share a
+  # single Chromium and a single outbound IP, so parallel Google sweeps cost
+  # memory and invite a block. Raise it only with a proxy pool configured.
+  browser_scrape_concurrency: 1
+  # The same for browser-free providers (Overpass/Nominatim over HTTP). Wider --
+  # the limit there is the free endpoint's politeness policy, not our resources.
+  browserless_scrape_concurrency: 3
+  # Ceiling on website enrichment fetches across ALL jobs, so parallel jobs cannot
+  # multiply lead_enrichment_concurrency into a crawler.
+  global_enrichment_concurrency: 10
+  # Websites enriched in parallel within one job.
+  lead_enrichment_concurrency: 5
+  # Backpressure buffer between the scrape stream and the enrichment workers.
+  enrichment_queue_size: 50
+  # How often (seconds) a running job's leads_found counter is flushed.
+  progress_interval_s: 2.0
+  # Cap on how many jobs GET /search returns.
+  recent_jobs_limit: 50
+  # Total wall-clock budget (seconds) for one expanding search -- the hard safety
+  # stop so a search can never run forever (Milestone 5). ~30 minutes: enough to
+  # fan a large target across many nearby areas, bounded for a paid deployment. On
+  # reaching it the runner stops starting new areas and finishes PARTIAL.
+  max_area_time_budget_s: 1800.0
+  # Absolute ceiling on localities scraped in one expanding search -- a second
+  # backstop alongside the time budget so a huge target over a dense catalogue
+  # still terminates. Reaching it finishes PARTIAL.
+  max_expansion_areas: 300
+  # Nearest not-yet-searched localities pulled from the catalogue per expansion
+  # step. Larger means fewer round-trips to the location catalogue.
+  nearest_batch_size: 12
+  # How far (km) Phase 2 reaches into neighbouring districts/cities once the
+  # origin's own city (Phase 1, unbounded) is exhausted. 60 km spans a metro and
+  # its satellite towns (e.g. NYC across its boroughs and nearby New Jersey).
+  max_expansion_radius_km: 60.0
+
+# =============================================================================
+# OpenStreetMap (Overpass) provider (Milestone 3): a free, legal, browser-free
+# lead source. A location is geocoded via Nominatim, then a POI query runs
+# against Overpass inside that area.
+# =============================================================================
+openstreetmap:
+  # Master switch: off => the provider is not built or registered.
+  enabled: true
+  # Nominatim geocoder (location -> coordinates + bounding box).
+  nominatim_url: "https://nominatim.openstreetmap.org"
+  # Overpass API endpoint that answers the POI query.
+  overpass_url: "https://overpass-api.de/api/interpreter"
+  # Descriptive crawler identity (required by Nominatim's usage policy).
+  user_agent: "LeadGenerator/1.0 (local business lead tool; contact: admin@localhost)"
+  # Per-request timeout for the geocode + Overpass calls, in milliseconds.
+  request_timeout_ms: 30000
+  # Upper bound on elements Overpass returns for one query.
+  max_elements: 500
+  # Retry/backoff for the idempotent geocode + Overpass calls.
+  retry_max_attempts: 3
+  retry_base_delay_s: 1.0
+  retry_max_delay_s: 8.0
+  retry_multiplier: 2.0
+  retry_jitter: 0.2
+
+# =============================================================================
+# Authentication (Milestone 6): validating the caller's bearer token.
+# =============================================================================
+auth:
+  # Master switch for API authentication. Off = every route open (the
+  # backwards-compatible local-only default). A production deployment MUST set
+  # this on once tokens flow: LG_AUTH__ENABLED=true
+  enabled: false
+  # 'mock' verifies a development HS256 JWT against mock_secret; 'nqd' (wired when
+  # NQD's OAuth is available) verifies an NQD RS256 token against NQD's JWKS.
+  mode: "mock"
+  # Development-only shared secret for mode='mock'. NOT a real secret -- anyone
+  # with it can mint tokens. The real deployment uses mode='nqd' + NQD's keys.
+  mock_secret: "dev-only-mock-secret-change-me-in-production-32b"
+  # Development entitlement (mode='mock'): are signed-in users subscribed, and
+  # until when. active=false simulates no subscription; an expiry in the past
+  # simulates a lapsed one -- both make protected routes answer 402.
+  mock_subscription_active: true
+  mock_subscription_expires_at: ""
+  # NQD OAuth (mode='nqd'); filled in when NQD exposes its endpoints.
+  nqd_issuer: ""
+  nqd_jwks_url: ""
+  nqd_audience: ""
+
+# =============================================================================
+# Per-user rate limiting (Milestone 6, P4.2): caps search submissions per user.
+# =============================================================================
+rate_limit:
+  # Off for local single-tenant use; a shared deployment sets it on:
+  # LG_RATE_LIMIT__ENABLED=true
+  enabled: false
+  # Sustained submissions per user per minute, and the burst allowance.
+  submit_per_minute: 20
+  submit_burst: 10
+
+# =============================================================================
+# Outbound proxy (Milestone 6, P4.2): where scraping traffic leaves from.
+#
+# A hosted deployment sends every request from one server IP -- the signal
+# Google's anti-bot systems key on, and why a shared instance is blocked long
+# before a laptop would be. Point this at a proxy (or a rotating proxy endpoint)
+# to spread that load. Off by default: a local run uses your own connection.
+# =============================================================================
+proxy:
+  # Master switch. On requires a server below, or config load fails loudly --
+  # silently going direct while you believe you are proxied is the worst outcome.
+  # Production: LG_PROXY__ENABLED=true
+  enabled: false
+  # The proxy endpoint, WITHOUT credentials. http/https only: Chromium cannot
+  # authenticate a SOCKS proxy. Example: "http://gateway.provider.example:8000"
+  server: ""
+  # Credentials, kept separate because that is the form Playwright takes; they
+  # are spliced (percent-encoded) into the URL for the httpx adapters.
+  # Set these from the environment, never in a committed file:
+  # LG_PROXY__USERNAME / LG_PROXY__PASSWORD
+  username: ""
+  password: ""
+  # Which traffic is proxied. The browser (Google Maps) and website enrichment
+  # are the ban risk, so they default on. OpenStreetMap defaults off: Nominatim
+  # and Overpass are free community endpoints that want a stable, identifiable
+  # caller, and shared proxy addresses are often already blocked there.
+  use_for_browser: true
+  use_for_enrichment: true
+  use_for_openstreetmap: false
+
+# =============================================================================
+# Client-executed scraping (Milestone 7): who fetches Google Maps.
+#
+# 'server' is this backend, from its own IP -- fine for a local install, and the
+# reason a hosted one gets blocked: every tenant's traffic looks like one very
+# busy machine. 'client' moves the fetching into each user's own browser via the
+# extension, so a request carries that user's address, and one user's block no
+# longer stops everybody.
+#
+# The two are mutually exclusive: in 'client' mode the server-side Google provider
+# is not registered at all, so it cannot be selected by accident.
+# Production (once the extension ships): LG_CLIENT_SCRAPE__GOOGLE_EXECUTION=client
+# =============================================================================
+client_scrape:
+  google_execution: "server"
+  # A published task waits this long to be claimed. Exceeding it means no browser
+  # is listening -- usually the side panel is closed. The job finishes PARTIAL
+  # with a message telling the user to open it.
+  claim_timeout_s: 60.0
+  # A claimed task may go this long without delivering or finishing before it is
+  # presumed dead. Longer than the slowest single page a client will scrape.
+  idle_timeout_s: 120.0
+  # Untrusted-input bounds. The client is a browser extension we shipped, but the
+  # HTTP call it makes is not trustworthy: anyone with a token can imitate it.
+  # Records per POST.
+  max_batch_size: 100
+  # Total records a task may deliver, as a multiple of the search's max_results.
+  # Above 1 because deduplication happens after delivery, so an honest client can
+  # legitimately send more rows than the search ends up keeping.
+  max_records_multiplier: 3.0
+  # Longest accepted string in any delivered field.
+  max_text_length: 500
+  # Deliveries per user per minute, and the burst allowance. Separate from the
+  # search-submission limit because one real scrape posts many batches.
+  batch_per_minute: 120.0
+  batch_burst: 40

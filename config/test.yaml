@@ -1,0 +1,23 @@
+# =============================================================================
+# Test overrides - layered on top of config/default.yaml
+# =============================================================================
+# Loaded when LG_APP__ENVIRONMENT=test (the pytest suite sets this).
+# Keeps the test run silent and off the developer's real data directory;
+# the test fixtures redirect paths.* to a temporary folder on top of this.
+# =============================================================================
+
+app:
+  debug: true
+
+server:
+  reload: false
+
+logging:
+  level: "WARNING"
+  console_enabled: false
+  file_enabled: false
+  log_requests: false
+
+database:
+  url: "sqlite+aiosqlite:///:memory:"
+  echo: false

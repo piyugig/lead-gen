@@ -1,0 +1,48 @@
+<!doctype html>
+<!--
+  A trimmed but structurally representative Google Maps *place detail* panel, as
+  opened when a result is clicked. Only the elements the detail parser reads are
+  kept: the title (readiness marker), and the phone / website / address controls
+  keyed by their stable `data-item-id`. LIVE-DOM NOTE: confirm these against live
+  Maps; the parser degrades to None on any that no longer match.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>City Dental Care - Google Maps</title>
+  </head>
+  <body>
+    <div role="main" aria-label="City Dental Care">
+      <div class="TIHn2">
+        <h1 class="DUwDvf lfPIob">City Dental Care</h1>
+      </div>
+
+      <div class="AeaXub">
+        <button
+          class="CsEnBe"
+          data-item-id="address"
+          aria-label="Address: 169-170, Akshardham Mandir Rd, Jaipur, Rajasthan 302017"
+        >
+          <div class="Io6YTe">169-170, Akshardham Mandir Rd, Jaipur, Rajasthan 302017</div>
+        </button>
+
+        <a
+          class="CsEnBe"
+          data-item-id="authority"
+          href="https://www.citydentalcare.example/"
+          aria-label="Website: citydentalcare.example"
+        >
+          <div class="Io6YTe">citydentalcare.example</div>
+        </a>
+
+        <button
+          class="CsEnBe"
+          data-item-id="phone:tel:+911412345678"
+          aria-label="Phone: 0141 234 5678"
+        >
+          <div class="Io6YTe">0141 234 5678</div>
+        </button>
+      </div>
+    </div>
+  </body>
+</html>

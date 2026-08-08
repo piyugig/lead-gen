@@ -1,0 +1,67 @@
+# Lead Generator backend -- self-hosted deployment.
+#
+#   docker compose up -d --build
+#
+# Brings up the FastAPI backend (auto-migrated + seeded on first start) on port 8000.
+# See DEPLOYMENT.md for the full guide and the TLS/reverse-proxy notes.
+#
+# Authentication is ON here. It is optional only while the backend is reachable
+# from nothing but this machine; the moment it is exposed -- a tunnel, a reverse
+# proxy, a port forward -- an open backend means anyone who learns the address can
+# read every lead in it. Leaving it on by default removes the chance of exposing it
+# and forgetting.
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lead-generator-backend:latest
+    container_name: lead-generator
+    restart: unless-stopped
+    ports:
+      # host:container. Bound to 127.0.0.1, so the port is not on the network at
+      # all. Reach it from outside by putting something in front that dials out --
+      # a tunnel (USER-GUIDE section 6) or a TLS reverse proxy (DEPLOYMENT.md) --
+      # rather than by widening this line, which would expose it to every machine
+      # on the local network as a side effect.
+      - "127.0.0.1:8000:8000"
+    environment:
+      LG_APP__ENVIRONMENT: production
+      LG_SERVER__HOST: 0.0.0.0
+      LG_SERVER__PORT: "8000"
+      # --- Authentication (Milestone 6) ---
+      # Required before exposing this backend anywhere. Mint dev tokens with
+      # scripts/mint_dev_token.py; switch mode to 'nqd' once NQD's OAuth is wired.
+      LG_AUTH__ENABLED: "true"
+      # The signing secret for dev tokens. The fallback is the value committed in
+      # config/default.yaml -- fine on a closed machine, NOT fine once the backend
+      # is reachable, because anyone with this repository could then mint a valid
+      # token. Put a real one in a local `.env` file (git-ignored) as
+      # LG_AUTH__MOCK_SECRET=... before exposing anything.
+      LG_AUTH__MOCK_SECRET: "${LG_AUTH__MOCK_SECRET:-dev-only-mock-secret-change-me-in-production-32b}"
+      # --- Where Google scraping runs (Milestone 7) ---
+      # 'server' (default) scrapes from this container's own IP -- fine for one
+      # user, blocked sooner or later once several share it. 'client' moves the
+      # fetching into each user's browser; see DEPLOYMENT.md section 4.3.
+      # LG_CLIENT_SCRAPE__GOOGLE_EXECUTION: "client"
+      # Chromium needs --no-sandbox inside a container. A list env var REPLACES the
+      # YAML value wholesale, so the default stealth flags are repeated here plus
+      # --no-sandbox. (Only used by the opt-in Google Maps provider; OSM is browser-free.)
+      LG_SCRAPING__LAUNCH_ARGS: '["--disable-blink-features=AutomationControlled","--disable-dev-shm-usage","--mute-audio","--force-color-profile=srgb","--no-sandbox"]'
+      # Outbound proxy (recommended once this is hosted: one server IP is what
+      # Google blocks). Uncomment and fill in -- enabling without a server makes
+      # startup fail loudly rather than scrape from the server's own address.
+      # Keep the password in a Compose env file, never in this committed file.
+      # LG_PROXY__ENABLED: "true"
+      # LG_PROXY__SERVER: "http://gateway.provider.example:8000"
+      # LG_PROXY__USERNAME: "${PROXY_USERNAME}"
+      # LG_PROXY__PASSWORD: "${PROXY_PASSWORD}"
+    volumes:
+      # Durable SQLite DB, logs, and exports survive container rebuilds.
+      - leadgen-data:/app/data
+    # A roomier /dev/shm keeps Chromium stable (belt-and-braces with --disable-dev-shm-usage).
+    shm_size: "256mb"
+
+volumes:
+  leadgen-data:

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Lead Generator</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="app-header">
+        <div class="app-header__title">
+          <img class="app-header__logo" src="icons/icon32.png" alt="" width="20" height="20" />
+          <h1>Lead Generator</h1>
+        </div>
+        <div class="app-header__status">
+          <span id="health-dot" class="health-dot health-dot--pending"></span>
+          <span id="health-label" class="health-label">Checking…</span>
+          <button
+            id="logout-button"
+            class="icon-button"
+            type="button"
+            title="Sign out"
+            aria-label="Sign out"
+            hidden
+          >
+            &#9099;
+          </button>
+          <button
+            id="settings-toggle"
+            class="icon-button"
+            type="button"
+            title="Settings"
+            aria-label="Settings"
+          >
+            &#9881;
+          </button>
+        </div>
+      </header>
+
+      <main class="app-main">
+        <!-- Settings: edit the backend URL (Module 6.1). Hidden until opened. -->
+        <section id="settings-region" class="settings" hidden aria-label="Settings">
+          <h2 class="settings__heading">Backend</h2>
+          <label class="settings__label" for="backend-url">Backend URL</label>
+          <div class="settings__row">
+            <input
+              id="backend-url"
+              class="settings__input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="http://127.0.0.1:8000"
+            />
+            <button id="backend-url-save" class="button button--primary" type="button">Save</button>
+          </div>
+          <p id="settings-message" class="settings-message"></p>
+          <p class="settings__hint">
+            Must be <code>http://127.0.0.1</code> or <code>http://localhost</code> (any port).
+            Start the backend with <code>scripts\run.ps1</code>.
+          </p>
+        </section>
+
+        <!-- Shown when the backend cannot be reached (Module 6.1). -->
+        <section id="connection-region" class="banner banner--error" hidden role="alert">
+          <p class="banner__text">
+            Can't reach the backend. Make sure it's running, then retry.
+          </p>
+          <div class="banner__actions">
+            <button id="connection-retry" class="button" type="button">Retry</button>
+            <button id="connection-settings" class="button" type="button">Open settings</button>
+          </div>
+        </section>
+
+        <!-- Login gate (Milestone 6): shown until the user is signed in. -->
+        <section id="login-region" class="region" hidden aria-label="Sign in"></section>
+
+        <!-- Renew-lock (Milestone 6): shown when signed in but not subscribed (402). -->
+        <section id="locked-region" class="region" hidden aria-label="Subscription"></section>
+
+        <!-- First-run disclosure for searches that scrape in this browser. -->
+        <section id="disclosure-region" class="region" hidden aria-label="Before your first search"></section>
+
+        <!-- Populated by later modules: search form (6.3), status (6.4), results (6.5). -->
+        <section id="search-region" class="region" aria-label="Search"></section>
+        <section id="status-region" class="region" aria-label="Job status"></section>
+        <section id="results-region" class="region" aria-label="Results"></section>
+
+        <!-- Pre-JS placeholder; the composition root hides it once it renders. -->
+        <p id="ready-hint" class="ready-hint" hidden>Loading…</p>
+      </main>
+    </div>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

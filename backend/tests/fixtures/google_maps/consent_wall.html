@@ -1,0 +1,16 @@
+<!-- Google's consent / cookie wall, shown before the map on a first visit from
+     some regions. The engine dismisses it by clicking one of CONSENT_BUTTONS;
+     there is no results feed here, so the parser returns [] (not an error), and
+     detect_block does not treat it as an anti-bot wall. -->
+<html>
+  <body>
+    <div class="consent-bump">
+      <h1>Before you continue to Google Maps</h1>
+      <p>We use cookies and data to deliver and maintain Google services.</p>
+      <form action="https://consent.google.com/save" method="POST">
+        <button type="submit" aria-label="Accept all">Accept all</button>
+        <button type="submit" aria-label="Reject all">Reject all</button>
+      </form>
+    </div>
+  </body>
+</html>

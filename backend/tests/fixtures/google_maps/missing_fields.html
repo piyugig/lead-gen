@@ -1,0 +1,35 @@
+<!-- Cards missing the optional fields (rating, reviews, phone, website). A name
+     and an address is still a lead; enrichment fills the rest. The parser must
+     yield these with None fields, never drop or error on them.
+
+     Card 1 also covers the unrated-card shape: with no rating there is no
+     rating row, so the wrapper is the card's first `.W4Efsd` and the
+     category/address line is still the first *nested* one. -->
+<div role="feed" aria-label="Results">
+  <div>
+    <div class="Nv2PK">
+      <a class="hfpxzc"
+         href="https://www.google.com/maps/place/New+Dental+Studio/data=!4m5!3m4!1s0x396c4b1111111111:0x2222222222222222!8m2!3d26.8!4d75.8"
+         aria-label="New Dental Studio"></a>
+      <div class="qBF1Pd fontHeadlineSmall">New Dental Studio</div>
+      <div class="W4Efsd">
+        <div class="W4Efsd">Dental clinic · Jagatpura</div>
+      </div>
+    </div>
+  </div>
+  <div>
+    <div class="Nv2PK">
+      <a class="hfpxzc"
+         href="https://www.google.com/maps/place/Corner+Dentist/data=!4m5!3m4!1s0x396c4b3333333333:0x4444444444444444!8m2!3d26.7!4d75.9"
+         aria-label="Corner Dentist"></a>
+      <div class="qBF1Pd fontHeadlineSmall">Corner Dentist</div>
+      <div class="W4Efsd">
+        <span class="MW4etd" aria-label="5.0 stars">5.0</span>
+        <span class="UY7F9">(3)</span>
+      </div>
+      <div class="W4Efsd">
+        <div class="W4Efsd">Dentist · Tonk Road</div>
+      </div>
+    </div>
+  </div>
+</div>

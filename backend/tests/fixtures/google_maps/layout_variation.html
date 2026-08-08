@@ -1,0 +1,37 @@
+<!-- Layout variations that exercise the fallback selectors:
+     * Card 1 drops the .qBF1Pd headline, so the name must fall back to the
+       .fontHeadlineSmall selector; and drops data-value="Website", so the
+       website must fall back to the .lcr4fd class.
+     * Card 2 has no headline element at all, so the name must fall back to the
+       link's aria-label (the name_aria field). It also carries the private-use
+       icon glyph Google splices between the category and the address, which
+       must not leak into the parsed address.
+     A markup rotation that hits the primary hook must still yield a named lead. -->
+<div role="feed">
+  <div>
+    <div class="Nv2PK">
+      <a class="hfpxzc"
+         href="https://www.google.com/maps/place/Green+Valley+Dental/data=!4m5!3m4!1s0x396c4b5555555555:0x6666666666666666!8m2!3d26.6!4d75.7"
+         aria-label="Green Valley Dental"></a>
+      <div class="fontHeadlineSmall">Green Valley Dental</div>
+      <div class="W4Efsd">
+        <span class="MW4etd">4.1</span>
+        <span class="UY7F9">1,024</span>
+      </div>
+      <div class="W4Efsd">
+        <div class="W4Efsd">Dental clinic · Mansarovar</div>
+      </div>
+      <a class="lcr4fd" href="https://greenvalley.example.com/#contact"></a>
+    </div>
+  </div>
+  <div>
+    <div class="Nv2PK">
+      <a class="hfpxzc"
+         href="https://www.google.com/maps/place/Sunrise+Dental/data=!4m5!3m4!1s0x396c4b7777777777:0x8888888888888888!8m2!3d26.5!4d75.6"
+         aria-label="Sunrise Dental"></a>
+      <div class="W4Efsd">
+        <div class="W4Efsd">Dentist · &#xe934; · Bani Park</div>
+      </div>
+    </div>
+  </div>
+</div>

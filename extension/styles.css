@@ -1,0 +1,901 @@
+/* Lead Generator side panel styling.
+ *
+ * Self-contained: no external fonts, sheets, or images beyond the bundled icons.
+ * Adapts to the browser's light/dark theme via prefers-color-scheme. Later
+ * modules (form, status, results) reuse the tokens and .button/.region classes
+ * defined here. */
+
+:root {
+  --accent: #0f766e;
+  --accent-strong: #0b5c55;
+  --accent-contrast: #ffffff;
+
+  --bg: #ffffff;
+  --bg-subtle: #f4f6f8;
+  --bg-inset: #eef1f4;
+  --border: #d8dde3;
+  --text: #1b2733;
+  --text-muted: #5b6874;
+
+  --ok: #16a34a;
+  --warn: #d97706;
+  --err: #dc2626;
+
+  --radius: 8px;
+  --gap: 12px;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #2dd4bf;
+    --accent-strong: #14b8a6;
+    --accent-contrast: #062925;
+
+    --bg: #0f1620;
+    --bg-subtle: #16202c;
+    --bg-inset: #1c2836;
+    --border: #2a3644;
+    --text: #e6edf3;
+    --text-muted: #9aa8b6;
+
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --err: #f87171;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-width: 320px;
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--bg);
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+/* ---- Header ---------------------------------------------------------------- */
+
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.app-header__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.app-header__logo {
+  display: block;
+  border-radius: 5px;
+}
+
+.app-header h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.app-header__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.health-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.health-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-muted);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--text-muted) 22%, transparent);
+}
+
+.health-dot--pending {
+  background: var(--text-muted);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--text-muted) 22%, transparent);
+}
+
+.health-dot--healthy {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent);
+}
+
+.health-dot--degraded {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 25%, transparent);
+}
+
+.health-dot--unhealthy {
+  background: var(--err);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--err) 25%, transparent);
+}
+
+/* ---- Buttons --------------------------------------------------------------- */
+
+.icon-button {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.icon-button:hover {
+  background: var(--bg-inset);
+  color: var(--text);
+}
+
+.button {
+  font: inherit;
+  padding: 7px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.button:hover {
+  background: var(--bg-inset);
+}
+
+.button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.button--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+  font-weight: 600;
+}
+
+.button--primary:hover {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+/* ---- Main / regions -------------------------------------------------------- */
+
+.app-main {
+  flex: 1;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+
+.region:empty {
+  display: none;
+}
+
+/* ---- Settings -------------------------------------------------------------- */
+
+.settings {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-subtle);
+  padding: 12px;
+}
+
+.settings__heading {
+  margin: 0 0 8px;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.settings__label {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.settings__row {
+  display: flex;
+  gap: 8px;
+}
+
+.settings__input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.settings__input:focus {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
+.settings__hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.settings__hint code,
+code {
+  background: var(--bg-inset);
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.settings-message {
+  margin: 8px 0 0;
+  font-size: 12px;
+  min-height: 1em;
+}
+
+.settings-message--ok {
+  color: var(--ok);
+}
+
+.settings-message--error {
+  color: var(--err);
+}
+
+/* ---- Banner ---------------------------------------------------------------- */
+
+.banner {
+  border-radius: var(--radius);
+  padding: 12px;
+  border: 1px solid var(--border);
+}
+
+.banner--error {
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
+  background: color-mix(in srgb, var(--err) 10%, var(--bg-subtle));
+}
+
+.banner__text {
+  margin: 0 0 10px;
+}
+
+.banner__actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* ---- Ready hint ------------------------------------------------------------ */
+
+.ready-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+  padding: 8px 0;
+}
+
+/* ---- Search form ----------------------------------------------------------- */
+
+.search-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  position: relative; /* anchors the autocomplete dropdown */
+}
+
+.field__label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.field__hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.field__input {
+  font: inherit;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  width: 100%;
+}
+
+.field__input:focus {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
+.field__input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.field-row {
+  display: flex;
+  gap: var(--gap);
+}
+
+.field-row .field {
+  flex: 1;
+}
+
+/* ---- Whole-city checkbox (M2.6) ------------------------------------------- */
+.field-check {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.field-check__input {
+  margin: 2px 0 0;
+  flex: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.field-check__input:disabled {
+  cursor: not-allowed;
+}
+
+.field-check__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.field-check__label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.field-check__hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.button--block {
+  width: 100%;
+  display: block;
+  padding: 9px 12px;
+}
+
+.form-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--err);
+}
+
+/* ---- Autocomplete dropdown (Module 6.x / M2.4) ----------------------------- */
+
+.autocomplete-list {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 4px;
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 18%);
+}
+
+.autocomplete-item {
+  padding: 7px 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.autocomplete-item:hover,
+.autocomplete-item--active {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
+}
+
+/* ---- Status card (transitional; replaced by ui/status.js in Module 6.4) ---- */
+
+.status-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-subtle);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.status-card__heading {
+  margin: 0;
+  font-size: 15px;
+}
+
+.status-card__summary {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.status-card__query {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.status-card__id {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.status-card__note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.status-card__tag {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+/* Status badge -- colours track the job lifecycle (reused in 6.4). */
+.status-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: var(--bg-inset);
+  color: var(--text-muted);
+}
+
+.status-badge--pending {
+  background: color-mix(in srgb, var(--text-muted) 20%, transparent);
+  color: var(--text-muted);
+}
+
+.status-badge--running {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent);
+}
+
+.status-badge--completed {
+  background: color-mix(in srgb, var(--ok) 20%, transparent);
+  color: var(--ok);
+}
+
+.status-badge--partial {
+  background: color-mix(in srgb, var(--warn) 22%, transparent);
+  color: var(--warn);
+}
+
+.status-badge--failed {
+  background: color-mix(in srgb, var(--err) 20%, transparent);
+  color: var(--err);
+}
+
+.status-badge--cancelled {
+  background: color-mix(in srgb, var(--text-muted) 20%, transparent);
+  color: var(--text-muted);
+}
+
+/* ---- Live status (Module 6.4) ---------------------------------------------- */
+
+.status-card__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.leads-count {
+  margin: 0;
+}
+
+.leads-count__n {
+  font-size: 26px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.leads-count__label {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.status-card__summary-line {
+  margin: 0;
+  font-weight: 500;
+}
+
+.status-card__reconnecting {
+  margin: 0;
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.status-error {
+  margin: 0;
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--err) 10%, var(--bg-inset));
+  word-break: break-word;
+}
+
+.status-error__code {
+  font-weight: 700;
+  color: var(--err);
+}
+
+.status-error__msg {
+  color: var(--text);
+}
+
+.button--danger {
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
+  color: var(--err);
+}
+
+.button--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--err) 12%, var(--bg));
+}
+
+/* A small indeterminate spinner shown while a job is active. */
+.spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-top-color: var(--accent);
+  animation: spin 0.7s linear infinite;
+  flex: none;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation-duration: 2s;
+  }
+}
+
+/* ---- Results (Module 6.5) -------------------------------------------------- */
+
+.results-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.results-header__count {
+  margin: 0;
+  font-size: 14px;
+}
+
+.results-export-error {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--err);
+}
+
+.results-empty,
+.results-loading {
+  margin: 8px 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.lead-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lead-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-subtle);
+  padding: 12px;
+}
+
+.lead-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lead-card__name {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.lead-card__category {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.lead-card__rating {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.lead-card__body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lead-field {
+  display: grid;
+  grid-template-columns: 74px 1fr;
+  gap: 8px;
+  font-size: 12px;
+  align-items: baseline;
+}
+
+.lead-field__label {
+  color: var(--text-muted);
+}
+
+.lead-field__value {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.lead-field__link {
+  color: var(--accent);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.lead-field__link:hover {
+  text-decoration: underline;
+}
+
+/* Social profile links -- a wrapping row of small pills below the card body. */
+.lead-socials {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lead-social {
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.lead-social:hover {
+  border-color: var(--accent);
+  text-decoration: underline;
+}
+
+/* Lead status chips -- reuse the badge shape with lead-specific colours. */
+.status-badge--lead-enriched {
+  background: color-mix(in srgb, var(--ok) 20%, transparent);
+  color: var(--ok);
+}
+
+.status-badge--lead-new {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+
+.status-badge--lead-enrichment_failed {
+  background: color-mix(in srgb, var(--warn) 22%, transparent);
+  color: var(--warn);
+}
+
+/* --- Login gate (Milestone 6) ------------------------------------------- */
+.login {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 2px;
+}
+.login__heading {
+  margin: 0;
+  font-size: 1.1rem;
+}
+.login__intro {
+  margin: 0;
+  color: var(--muted, #64748b);
+  font-size: 0.9rem;
+}
+.login__divider {
+  display: flex;
+  align-items: center;
+  text-align: center;
+  color: var(--muted, #94a3b8);
+  font-size: 0.78rem;
+  gap: 8px;
+  margin: 4px 0;
+}
+.login__divider::before,
+.login__divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--border, #e2e8f0);
+}
+.login__token {
+  resize: vertical;
+  min-height: 56px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+
+/* --- Renew-lock (Milestone 6) ------------------------------------------- */
+.locked {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 2px;
+}
+.locked__heading {
+  margin: 0;
+  font-size: 1.1rem;
+}
+.locked__message {
+  margin: 0;
+  color: var(--muted, #64748b);
+  font-size: 0.9rem;
+}
+
+/* --- Client-scraping disclosure (Milestone 7) ----------------------------- */
+/* Deliberately not styled to be skimmed past: full-width, unhurried spacing,
+   and the account-risk block visually separated so it cannot read as fine print. */
+.disclosure {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.disclosure__title {
+  margin: 0;
+  font-size: 15px;
+}
+
+.disclosure__lead {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.disclosure__list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  line-height: 1.45;
+}
+
+.disclosure__warning {
+  border-left: 3px solid var(--warning, #b7791f);
+  background: var(--surface-muted, #fffaf0);
+  padding: 10px 12px;
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.disclosure__warning-title {
+  margin: 0;
+  font-size: 13px;
+}
+
+.disclosure__warning p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.disclosure__confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.disclosure__actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* The worker's live line, between the poller's ticks. */
+.status-card__activity {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted, #5b6472);
+}
