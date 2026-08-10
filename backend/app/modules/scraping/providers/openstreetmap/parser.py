@@ -82,7 +82,12 @@ def _address(tags: Mapping[str, Any]) -> str | None:
     """Assemble a readable address from the OSM ``addr:*`` tags, or `None`."""
     street = _clean(tags.get("addr:street"))
     house = _clean(tags.get("addr:housenumber"))
-    line = f"{house} {street}".strip() if street else None
+    # Joined rather than interpolated: a street with no house number is the
+    # common case in OSM, and an f-string renders that missing value as the
+    # literal text "None", which .strip() does not remove -- producing
+    # addresses like "None Prince Road, Jaipur". The house number is still
+    # only emitted alongside a street, since it means nothing on its own.
+    line = " ".join(part for part in (house, street) if part) if street else None
     parts = [
         line,
         _clean(tags.get("addr:suburb")) or _clean(tags.get("addr:neighbourhood")),
