@@ -1,0 +1,79 @@
+# Lead Generator backend -- deployment for a self-hosted server.
+#
+#   docker network create nqd-net        # once, if it does not exist yet
+#   docker compose -f docker-compose.server.yml up -d --build
+#
+# Used INSTEAD of docker-compose.yml, not on top of it. An override file would
+# have been less repetitive, but Compose *concatenates* `ports` across files
+# rather than replacing them, so the base file's binding would survive and fight
+# this one. A standalone file removes that whole class of surprise; the trade is
+# that changes to docker-compose.yml do not reach here, so keep the two in step.
+#
+# The shape this assumes: NOTHING outside the Docker network can reach this
+# service. There is no `ports:` section -- deliberately -- so the only way in is
+# the NQD api container, which forwards a narrow allowlist at /api/leadgen/*.
+# That is what makes running unauthenticated acceptable here: there is nothing to
+# authenticate to but the api, and the api is where identity and rate limiting
+# live. If you ever add a `ports:` line, you have moved the security boundary and
+# LG_AUTH__ENABLED must be reconsidered in the same commit.
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lead-generator-backend:latest
+    container_name: lead-generator
+    restart: unless-stopped
+    networks:
+      nqd-net:
+        aliases:
+          # The name the api dials. Pinned as an alias rather than relying on the
+          # container name so a rename here cannot silently break the api's
+          # LEADGEN_URL, which is in a different repository.
+          - lead-generator
+    environment:
+      LG_APP__ENVIRONMENT: production
+      LG_SERVER__HOST: 0.0.0.0
+      LG_SERVER__PORT: "8000"
+
+      # Off, because the only caller is the api container on a private network.
+      # It is also currently the only workable setting: the CORS allow_headers
+      # list in backend/app/main.py does not include Authorization, so a browser
+      # could not send a token even if one existed. Both reasons must stop being
+      # true before this flips.
+      LG_AUTH__ENABLED: "false"
+
+      # No CORS entries on purpose. No browser talks to this service any more --
+      # requests arrive from the api's server-side fetch, which sends no Origin
+      # header and is not subject to the same-origin policy at all.
+
+      # Every caller is the same anonymous "local" user, so the base config's
+      # per-owner limit of 1 would let one visitor's search block everyone else's
+      # for up to the 30-minute area budget. Matched to the global ceiling so all
+      # three job slots are reachable.
+      LG_JOBS__MAX_CONCURRENT_JOBS: "3"
+      LG_JOBS__MAX_CONCURRENT_JOBS_PER_OWNER: "3"
+
+      # Chromium needs --no-sandbox inside a container. A list env var REPLACES
+      # the YAML value wholesale, so the default stealth flags are repeated here
+      # plus that one. Only the opt-in Google Maps provider uses the browser;
+      # OpenStreetMap is browser-free.
+      LG_SCRAPING__LAUNCH_ARGS: '["--disable-blink-features=AutomationControlled","--disable-dev-shm-usage","--mute-audio","--force-color-profile=srgb","--no-sandbox"]'
+    volumes:
+      # Durable SQLite DB, logs and exports; survives `down` and rebuilds.
+      - leadgen-data:/app/data
+    # A roomier /dev/shm keeps Chromium stable (belt-and-braces with the
+    # --disable-dev-shm-usage flag above).
+    shm_size: "256mb"
+
+networks:
+  # Created by hand and shared with the api's compose project, which lives in a
+  # different repository. External rather than defined here so neither project
+  # owns it -- whichever one is brought down second would otherwise delete a
+  # network the other is still attached to.
+  nqd-net:
+    external: true
+
+volumes:
+  leadgen-data:
