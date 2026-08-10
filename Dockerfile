@@ -34,7 +34,13 @@ RUN pip install -e /app/backend \
 # Reference config the app reads relative to PROJECT_ROOT (=/app), and the entrypoint.
 COPY config/ /app/config/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+# An explicit mode, not `chmod +x`: `+x` only ADDS the execute bit and leaves the
+# read bits at whatever COPY carried over from the build context. The container
+# runs as a non-root user, and a script it cannot READ fails as
+# "cannot open ... Permission denied" the moment the shebang hands it to sh --
+# which reads like a missing file rather than a mode problem. 755 states both
+# bits for everyone and cannot inherit a surprise.
+RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 
 # A non-root runtime user that owns the writable data directory (the volume mount).
 RUN useradd --create-home --uid 10001 appuser \
