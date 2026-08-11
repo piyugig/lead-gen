@@ -28,11 +28,21 @@ WORKDIR /app
 # source). `--with-deps` apt-installs Chromium's shared libraries (needs root, which
 # the build has). This is the slow, cache-worthy layer, so it precedes config.
 COPY backend/ /app/backend/
-RUN pip install -e /app/backend \
+# COPY carries the build context's permissions across unchanged, so a clone made
+# under a restrictive umask (077 is a common server default) arrives as 0700
+# directories. The container runs as a non-root user, which then cannot read the
+# source at all: Python finds `app` as an EMPTY namespace package -- __file__ is
+# None, no __init__.py was ever visible -- and every `app.*` import fails with a
+# message that points at the module rather than at the permissions. `a+rX` grants
+# read to everyone and traverse only where it already applies (directories and
+# real executables), so nothing becomes executable that was not.
+RUN chmod -R a+rX /app/backend \
+    && pip install -e /app/backend \
     && playwright install --with-deps chromium
 
 # Reference config the app reads relative to PROJECT_ROOT (=/app), and the entrypoint.
 COPY config/ /app/config/
+RUN chmod -R a+rX /app/config
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # An explicit mode, not `chmod +x`: `+x` only ADDS the execute bit and leaves the
 # read bits at whatever COPY carried over from the build context. The container
