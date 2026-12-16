@@ -76,7 +76,7 @@ class ResultCollector:
         snapshots: AsyncIterator[PageSnapshot],
         *,
         limit: int,
-    ) -> AsyncIterator[RawBusiness]:
+    ) -> AsyncGenerator[RawBusiness]:
         """Stream up to `limit` deduplicated `RawBusiness` records.
 
         Args:

@@ -21,7 +21,17 @@ extension talks to. One container serves many users (multi-tenant).
 
 ## 2. Quick start
 
-From the project root (the directory with this file and the `Dockerfile`):
+From the project root (the directory with this file and the `Dockerfile`).
+
+Before the first start, create a `.env` file next to `docker-compose.yml` with a
+token-signing secret (compose refuses to start without one). `.env` is git-ignored;
+never commit it.
+
+```bash
+echo "LG_AUTH__MOCK_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" >> .env
+```
+
+Then build and start:
 
 ```bash
 docker compose up -d --build
@@ -210,22 +220,27 @@ address — by design, and disclosed to them before their first search.
 
 `google_places` gets Google's business data from the official Places API (New)
 rather than a rendered Maps page. It needs no Chromium, takes about a second per
-area and is never shown a CAPTCHA. It is off until you set a key.
+area and is never shown a CAPTCHA. It is off until you turn it on and set a key.
 
 1. In Google Cloud, create a project, turn billing on and enable **Places API (New)**.
 2. Create an API key and restrict it to *Places API (New)* (and to your server IP).
-3. Set it in the backend's environment, never in a committed file:
+3. Set **both** variables below in the backend's environment (for Docker, in
+   `.env`; both compose files pass them through), never in a committed file. The
+   key alone does not turn the provider on:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `LG_GOOGLE_PLACES__ENABLED` | `false` | Registers the `google_places` provider. Startup fails if this is on and the key is empty. |
 | `LG_GOOGLE_PLACES__API_KEY` | empty | The API key. |
-| `LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY` | `33` | Cap on API requests per UTC day across all jobs (0 = no cap). Counted in memory, so a restart resets it. |
+| `LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY` | `31` | Cap on API requests per UTC day across all jobs (0 = no cap). Counted in memory, so a restart resets it. |
 | `LG_GOOGLE_PLACES__MAX_PAGES` | `3` | Pages per query, 20 places each. Google stops at 60 places. |
 
 **Cost.** Each request asks for phone and website, so Google bills it at the
 *Text Search Enterprise* SKU, which includes 1,000 free requests a month. One area
-costs 1–3 requests. The default daily cap of 33 keeps a month inside the free tier.
+costs 1–3 requests. The default daily cap of 31 keeps a month inside the free tier
+(31 × 31 = 961), as long as the backend is not restarted: the count is in memory,
+so each restart grants that day a fresh 31. A request that never reached Google,
+or that Google answered with 429 or a 5xx, is not counted.
 An expanding search over many areas spends the cap quickly; raise it once you have
 checked the current price on Google's pricing page. When the cap or a key problem
 stops the provider, an expanding search keeps going with its other providers and
@@ -265,6 +280,9 @@ Then the extension is configured to call `https://api.your-domain.com`.
 git pull                       # or copy the new source
 docker compose up -d --build   # rebuild + restart; the volume (data) is kept
 ```
+
+A checkout from before `LG_AUTH__MOCK_SECRET` became mandatory will not start
+until `.env` has one; add it as in section 2.
 
 Database migrations run automatically on start.
 

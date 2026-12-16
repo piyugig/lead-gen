@@ -22,6 +22,7 @@ from app.core.exceptions import (
     JobNotFoundError,
     NoResultsError,
     ParseError,
+    ScraperError,
 )
 from app.domain.client_scrape import ScrapeOutcome
 from app.domain.entities import GeoPoint, Lead, Location, RawBusiness, SearchJob, SearchQuery
@@ -38,7 +39,7 @@ from app.domain.value_objects import EmailAddress, Fingerprint
 from app.infrastructure.client_scrape import InMemoryClientScrapeBroker
 from app.modules.scraping.providers.client import ClientScraper
 from app.modules.scraping.registry import ScraperRegistry
-from app.modules.scraping.runner import SearchRunner
+from app.modules.scraping.runner import SearchRunner, _RunResult
 
 pytestmark = pytest.mark.unit
 
@@ -66,6 +67,13 @@ class _FakeJobRepo(JobRepositoryPort):
         return [j for j in self.jobs.values() if not j.is_terminal]
 
     async def update_progress(self, job: SearchJob) -> bool:
+        stored = self.jobs.get(job.job_id)
+        if stored is None or stored.status is not JobStatus.RUNNING:
+            return False
+        self.jobs[job.job_id] = job
+        return True
+
+    async def finish(self, job: SearchJob) -> bool:
         stored = self.jobs.get(job.job_id)
         if stored is None or stored.status is not JobStatus.RUNNING:
             return False
@@ -106,6 +114,9 @@ class _FakeJobLeadRepo(JobLeadRepositoryPort):
 
     async def list_for_job(self, job_id: str) -> Sequence[Lead]:
         return []
+
+    async def count_for_job(self, job_id: str) -> int:
+        return sum(1 for linked_job, _ in self.links if linked_job == job_id)
 
 
 class _FakeLocationRepo(LocationRepositoryPort):
@@ -1068,6 +1079,70 @@ class TestExpandingCoverage:
         assert final.status is JobStatus.PARTIAL  # coverage was incomplete
         assert final.message is not None and "google_maps" in final.message
 
+    async def _sweep_two_providers(
+        self, google: _PerAreaScraper, osm: _PerAreaScraper
+    ) -> SearchJob:
+        location_repo = _FakeLocationRepo(origin=_origin(), nearby=[_locality("Area A")])
+        runner, job_repo, _, _ = _make(google, osm, location_repo=location_repo)
+        runner.start()
+        try:
+            job = await runner.submit(
+                _query(
+                    expand=True,
+                    providers=(SourceType.GOOGLE_MAPS, SourceType.OPEN_STREET_MAP),
+                )
+            )
+            return await _drain(job_repo, job.job_id)
+        finally:
+            await runner.stop()
+
+    async def test_an_empty_first_provider_does_not_skip_the_next(self) -> None:
+        google = _PerAreaScraper(
+            {"Jaipur": [_business("g-o")]},
+            errors={"Area A, Jaipur": NoResultsError()},
+        )
+        osm = _PerAreaScraper(
+            {"Jaipur": [_business("m-o")], "Area A, Jaipur": [_business("m-a")]},
+            source=SourceType.OPEN_STREET_MAP,
+        )
+        final = await self._sweep_two_providers(google, osm)
+
+        assert osm.calls == ["Jaipur", "Area A, Jaipur"]
+        assert final.leads_found == 3  # m-a kept from the area Google found empty
+        assert final.status is JobStatus.COMPLETED  # empty is not a failure
+
+    async def test_a_rejected_first_provider_does_not_skip_the_next(self) -> None:
+        bad_request = ScraperError("Google Places rejected the request (400).")
+        bad_request.retryable = False
+        google = _PerAreaScraper(
+            {"Jaipur": [_business("g-o")]}, errors={"Area A, Jaipur": bad_request}
+        )
+        osm = _PerAreaScraper(
+            {"Jaipur": [_business("m-o")], "Area A, Jaipur": [_business("m-a")]},
+            source=SourceType.OPEN_STREET_MAP,
+        )
+        final = await self._sweep_two_providers(google, osm)
+
+        assert osm.calls == ["Jaipur", "Area A, Jaipur"]
+        assert final.leads_found == 3
+        assert final.status is JobStatus.PARTIAL  # the failed search left a gap
+        assert final.message is not None and "1 provider searches failed" in final.message
+
+    async def test_an_area_where_every_provider_fails_is_skipped(self) -> None:
+        google = _PerAreaScraper(
+            {"Jaipur": [_business("g-o")]}, errors={"Area A, Jaipur": ParseError()}
+        )
+        osm = _PerAreaScraper(
+            {"Jaipur": [_business("m-o")]},
+            errors={"Area A, Jaipur": ParseError()},
+            source=SourceType.OPEN_STREET_MAP,
+        )
+        final = await self._sweep_two_providers(google, osm)
+
+        assert final.leads_found == 2
+        assert final.status is JobStatus.PARTIAL
+        assert final.message is not None and "1 localities were skipped" in final.message
+
     async def test_an_area_stops_mid_stream_once_the_target_is_met(self) -> None:
         # Target 3: the origin gives 1; Area A's stream is cut after its 2nd new
         # lead rather than drained to the end.
@@ -1321,3 +1396,33 @@ class TestRestartRecovery:
 
         assert wrote is False
         assert job_repo.jobs[job.job_id].status is JobStatus.FAILED
+
+    @pytest.mark.parametrize(("ticked", "linked"), [(0, 5), (2, 5), (6, 5)])
+    async def test_recovery_counts_the_leads_actually_saved(self, ticked: int, linked: int) -> None:
+        # Leads saved after the last progress tick are linked but not yet counted.
+        runner, job_repo, _, job_lead_repo = _make(_PerAreaScraper({}))
+        job = await runner.submit(_query())
+        job_repo.jobs[job.job_id] = job.start(datetime.now(UTC)).report_progress(ticked)
+        job_lead_repo.links.extend((job.job_id, lead_id) for lead_id in range(linked))
+
+        await runner.recover_interrupted()
+
+        closed = job_repo.jobs[job.job_id]
+        assert closed.status is JobStatus.PARTIAL
+        assert closed.leads_found == max(ticked, linked)
+
+    async def test_a_late_final_write_does_not_overwrite_a_recovered_job(self) -> None:
+        # Rolling deploy: the new process recovered the job; then the old process
+        # finishes its run. Its final write must not replace the recovered state.
+        runner, job_repo, _, _ = _make(_PerAreaScraper({}))
+        job = await runner.submit(_query())
+        running = job.start(datetime.now(UTC))
+        job_repo.jobs[job.job_id] = running
+        recovered = running.complete_partial(
+            datetime.now(UTC), leads_found=4, message="Interrupted by a service restart."
+        )
+        job_repo.jobs[job.job_id] = recovered
+
+        await runner._finalize(running, _RunResult(JobStatus.FAILED, error_code="X"), 0)
+
+        assert job_repo.jobs[job.job_id] == recovered

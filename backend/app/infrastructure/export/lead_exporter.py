@@ -97,9 +97,10 @@ class LeadExporter(ExporterPort):
         for row, lead in enumerate(leads, start=2):
             for column, value in enumerate(_cell_row(lead), start=1):
                 cell = sheet.cell(row=row, column=column, value=_xlsx_safe(value))
-                # openpyxl turns any string starting with "=" into a formula; a
-                # scraped value must stay inert text.
-                if cell.data_type == "f":
+                # openpyxl turns any string starting with "=" into a formula, and
+                # one like "#N/A" into an error cell that breaks formulas over the
+                # row; a scraped value must stay inert text.
+                if cell.data_type in ("f", "e"):
                     cell.data_type = "s"
                 if column in _TEXT_COLUMN_INDEXES:
                     cell.number_format = "@"

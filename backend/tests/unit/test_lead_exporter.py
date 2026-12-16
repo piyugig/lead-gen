@@ -140,6 +140,14 @@ class TestUntrustedText:
         assert cell.value == payload
         assert cell.data_type == "s"
 
+    @pytest.mark.parametrize("payload", ["#N/A", "#DIV/0!", "#REF!", "#VALUE!"])
+    def test_xlsx_stores_an_error_literal_as_text_not_an_error_cell(self, payload: str) -> None:
+        data = LeadExporter().to_xlsx([_lead("r1", name=payload)])
+
+        cell = _xlsx_sheet(data).cell(row=2, column=1)
+        assert cell.value == payload
+        assert cell.data_type == "s"
+
     def test_csv_neutralises_formula_triggers_in_free_text(self) -> None:
         rows = _csv_rows(LeadExporter().to_csv([_lead("r1", name="=1+1", address="@SUM(A1)")]))
 

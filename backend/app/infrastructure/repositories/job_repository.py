@@ -73,6 +73,19 @@ class SqlJobRepository(JobRepositoryPort):
             result = await session.execute(stmt)
             return cast("CursorResult[Any]", result).rowcount > 0
 
+    async def finish(self, job: SearchJob) -> bool:
+        stmt = (
+            update(SearchJobORM)
+            .where(
+                SearchJobORM.job_id == job.job_id,
+                SearchJobORM.status == JobStatus.RUNNING.value,
+            )
+            .values(**job_mutable_values(job))
+        )
+        async with self._session_factory() as session, session.begin():
+            result = await session.execute(stmt)
+            return cast("CursorResult[Any]", result).rowcount > 0
+
     async def get(self, job_id: str) -> SearchJob | None:
         async with self._session_factory() as session:
             row = (

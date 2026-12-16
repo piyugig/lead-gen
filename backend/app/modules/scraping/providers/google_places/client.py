@@ -8,7 +8,10 @@ repeat the first request exactly, changing only ``pageToken`` (and ``pageSize``)
 
 Billing is per request at the highest SKU any requested field belongs to; phone,
 website, rating and review count are *Enterprise* fields, so every call here is an
-Enterprise call. `DailyRequestBudget` is the brake on that.
+Enterprise call. `DailyRequestBudget` is the brake on that. A request is charged
+to it only once Google has answered it: one that never reached Google (DNS,
+connect, timeout) or that Google turned away with 429/5xx is refunded, so a short
+outage plus retries cannot use the day up.
 
 Status mapping (Google's JSON error body is ``{"error": {"code", "message",
 "status"}}``):
@@ -114,9 +117,7 @@ class DailyRequestBudget:
 
     def take(self) -> None:
         """Spend one request, or raise `BlockedByTargetError` if the day is used up."""
-        day = self._today()
-        if day != self._day:
-            self._day, self._used = day, 0
+        self._roll_over()
         if self._max and self._used >= self._max:
             raise BlockedByTargetError(
                 f"The daily Google Places request limit ({self._max}) is used up; "
@@ -124,6 +125,17 @@ class DailyRequestBudget:
                 details={"service": _SERVICE, "limit": self._max},
             )
         self._used += 1
+
+    def refund(self) -> None:
+        """Give back a request that was taken but never billed (same day only)."""
+        self._roll_over()
+        if self._used > 0:
+            self._used -= 1
+
+    def _roll_over(self) -> None:
+        day = self._today()
+        if day != self._day:
+            self._day, self._used = day, 0
 
 
 class PlacesTextSearchClient:
@@ -173,13 +185,19 @@ class PlacesTextSearchClient:
         try:
             response = await self._http_client.post_json(self._endpoint, body, headers=headers)
         except WebsiteUnreachableError as exc:
+            self._budget.refund()  # never reached Google
             raise ExternalServiceError(
                 "Could not reach the Google Places API.", details={"service": _SERVICE}, cause=exc
             ) from exc
+        except BaseException:
+            self._budget.refund()  # cancelled, or failed before an answer
+            raise
 
         payload = _json(response.text)
         status = response.status_code
         if not response.ok:
+            if status == _TOO_MANY_REQUESTS or status >= _SERVER_ERROR_FLOOR:
+                self._budget.refund()  # turned away, not served
             raise _error_for(status, payload)
         if not isinstance(payload, dict):
             raise ParseError(

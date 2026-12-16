@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 
 from playwright.async_api import (
     Browser,
@@ -107,8 +107,11 @@ class PlaywrightBrowser(BrowserPort):
                 max_no_progress_steps=self._config.max_no_progress_steps,
                 max_time_s=self._config.max_pagination_time_s,
             )
-            async for snapshot in pagination.paginate(controller, plan, limits=limits):
-                yield snapshot
+            # aclosing: when the consumer stops early, pagination is torn down here,
+            # before the page and its context close, not later under GC.
+            async with aclosing(pagination.paginate(controller, plan, limits=limits)) as snapshots:
+                async for snapshot in snapshots:
+                    yield snapshot
 
     @asynccontextmanager
     async def _page(self, url: str, *, block: bool, action: str) -> AsyncGenerator[Page]:
@@ -122,8 +125,21 @@ class PlaywrightBrowser(BrowserPort):
         context: BrowserContext | None = None
         try:
             browser = await self._ensure_browser()
-            context = await self._new_context(browser)
-            page = await context.new_page()
+            try:
+                context = await self._new_context(browser)
+                page = await context.new_page()
+            except PlaywrightError:
+                raise
+            except Exception as exc:
+                # Not a Playwright error: the driver process itself is gone (its pipe
+                # closed), while the browser object still reports "connected". Every
+                # later scrape would fail the same way, so drop it and relaunch next time.
+                await self._mark_dead()
+                raise BrowserError(
+                    "The browser driver stopped responding; it will be restarted.",
+                    details={"url": url},
+                    cause=exc,
+                ) from exc
             page.set_default_timeout(self._config.navigation_timeout_ms)
             page.set_default_navigation_timeout(self._config.navigation_timeout_ms)
             await resource_blocking.install(
@@ -197,10 +213,10 @@ class PlaywrightBrowser(BrowserPort):
                     ),
                     proxy=self._launch_proxy(),
                 )
-            except PlaywrightError as exc:
+            except Exception as exc:
                 # Never keep a half-dead driver: the next fetch retries from scratch.
-                self._failed = True
-                await self._discard()
+                # (Any exception: a dead driver does not raise Playwright's own type.)
+                await self._mark_dead()
                 raise BrowserError(
                     "The browser failed to launch. If Chromium is not installed, "
                     "run 'playwright install chromium'.",
@@ -217,6 +233,11 @@ class PlaywrightBrowser(BrowserPort):
                 },
             )
             return self._browser
+
+    async def _mark_dead(self) -> None:
+        """Record a dead browser or driver and drop both, so health says `crashed`."""
+        self._failed = True
+        await self._discard()
 
     async def _discard(self) -> None:
         """Drop the browser and driver without raising, so the next launch is fresh."""

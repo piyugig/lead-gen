@@ -6,13 +6,18 @@ So the write is an ``INSERT ... ON CONFLICT(fingerprint) DO UPDATE``: a brand-ne
 business is inserted; a business already seen has its details refreshed in
 place. `created_at` survives the update; only `updated_at` moves.
 
-Enrichment results are **never downgraded** by a later run. A business found
-again while its website is down (ENRICHMENT_FAILED), or by a run with enrichment
-off (NEW), or whose site no longer shows an address, must not wipe the emails and
-socials an earlier run collected. So `email`, `socials` and `status` only take the
-new value when it carries something; the `lead_emails` children are replaced only
-when the new lead has emails, keeping the ordered table and the flat
-`leads.email` mirror in lock-step.
+Contact details and enrichment results are **never downgraded** by a later run.
+A business found again from a list card without its detail page (no phone, no
+website), while its website is down (ENRICHMENT_FAILED), or by a run with
+enrichment off (NEW), must not wipe what an earlier run collected. So `phone`,
+`website`, `address`, `email`, `socials` and `status` only take the new value
+when it carries something; the `lead_emails` children are replaced only when the
+new lead has emails, keeping the ordered table and the flat `leads.email` mirror
+in lock-step.
+
+The one exception is a **changed website**: emails and socials mined from the old
+site do not describe the new one, so when the website changes they are replaced
+outright (even by nothing) and an ENRICHED status is not kept.
 """
 
 from __future__ import annotations
@@ -46,9 +51,6 @@ _UPDATABLE_COLUMNS: tuple[str, ...] = (
     "source_ref",
     "name",
     "category",
-    "phone",
-    "website",
-    "address",
     "city",
     "state",
     "postal_code",
@@ -64,22 +66,50 @@ _UPDATABLE_COLUMNS: tuple[str, ...] = (
 # docstring): new data wins only when it is present, so a failed or skipped
 # re-enrichment keeps what an earlier run found.
 _ENRICHED = LeadStatus.ENRICHED.value
+
+
+def _keep_unless_blank(column: str) -> ColumnElement[object]:
+    """The new value when it carries something, else the stored one."""
+    return literal_column(
+        f"CASE WHEN excluded.{column} IS NOT NULL AND excluded.{column} != '' "
+        f"THEN excluded.{column} ELSE leads.{column} END"
+    )
+
+
+# True when the row still describes the same website: none was given this time
+# (it is kept), or the same one was, ignoring case and a trailing slash. In an
+# ON CONFLICT update every `leads.x` is the value *before* the update.
+_SAME_SITE = (
+    "(excluded.website IS NULL OR excluded.website = '' "
+    "OR lower(rtrim(excluded.website, '/')) = lower(rtrim(leads.website, '/')))"
+)
+
 _MERGED_COLUMNS: dict[str, ColumnElement[object]] = {
+    "phone": _keep_unless_blank("phone"),
+    "website": _keep_unless_blank("website"),
+    "address": _keep_unless_blank("address"),
     "email": literal_column(
-        "CASE WHEN excluded.email IS NOT NULL AND excluded.email != '' "
-        "THEN excluded.email ELSE leads.email END"
+        f"CASE WHEN {_SAME_SITE} AND (excluded.email IS NULL OR excluded.email = '') "
+        "THEN leads.email ELSE excluded.email END"
     ),
     "socials": literal_column(
-        "CASE WHEN excluded.socials IS NOT NULL "
-        "AND excluded.socials NOT IN ('{}', 'null', '') "
-        "THEN excluded.socials ELSE leads.socials END"
+        f"CASE WHEN {_SAME_SITE} AND (excluded.socials IS NULL "
+        "OR excluded.socials IN ('{}', 'null', '')) "
+        "THEN leads.socials ELSE excluded.socials END"
     ),
-    # ENRICHED is sticky: a later NEW/ENRICHMENT_FAILED never demotes it.
+    # ENRICHED is sticky for the same site: a later NEW/ENRICHMENT_FAILED never
+    # demotes it. A new site was never enriched, so it takes the new status.
     "status": literal_column(
-        f"CASE WHEN leads.status = '{_ENRICHED}' AND excluded.status != '{_ENRICHED}' "
+        f"CASE WHEN {_SAME_SITE} AND leads.status = '{_ENRICHED}' "
+        f"AND excluded.status != '{_ENRICHED}' "
         "THEN leads.status ELSE excluded.status END"
     ),
 }
+
+
+def _site_key(website: object) -> str:
+    """A website as `_SAME_SITE` compares it (case and trailing slash ignored)."""
+    return str(website or "").rstrip("/").lower()
 
 
 class SqlLeadRepository(LeadRepositoryPort):
@@ -103,11 +133,23 @@ class SqlLeadRepository(LeadRepositoryPort):
 
         async with self._session_factory() as session:
             async with session.begin():
+                previous_site = (
+                    await session.execute(
+                        select(LeadORM.website).where(LeadORM.fingerprint == lead.fingerprint.value)
+                    )
+                ).one_or_none()
                 lead_id = (await session.execute(upsert_stmt)).scalar_one()
                 # A fresh set of emails replaces the old one wholesale; an empty set
-                # (site down, enrichment off, nothing found this time) keeps it.
+                # (site down, enrichment off, nothing found this time) keeps it --
+                # unless the website changed, when the old site's emails go too.
+                new_site = _site_key(values["website"])
+                site_changed = (
+                    previous_site is not None
+                    and bool(new_site)
+                    and new_site != _site_key(previous_site[0])
+                )
                 children = lead_email_rows(lead_id, lead)
-                if children:
+                if children or site_changed:
                     await session.execute(
                         delete(LeadEmailORM).where(LeadEmailORM.lead_id == lead_id)
                     )

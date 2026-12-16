@@ -240,6 +240,24 @@ class TestPromptTeardown:
         assert len(collected) == 1
         assert browser.closed is True
 
+    @pytest.mark.parametrize("detail_fetch_enabled", [False, True])
+    async def test_a_consumer_stopping_early_closes_the_browser_before_returning(
+        self, detail_fetch_enabled: bool
+    ) -> None:
+        # The runner stops a provider at the sweep target and then releases its
+        # browser slot. The page must be closed by then, not later under GC.
+        browser = ClosingBrowser([_fixture("results_feed.html")])
+        stream = _scraper(browser, detail_fetch_enabled=detail_fetch_enabled).scrape(
+            _QUERY, job_id="test-job"
+        )
+        first = await anext(stream)
+        assert first.name
+        assert browser.closed is False
+
+        await stream.aclose()  # type: ignore[attr-defined]
+
+        assert browser.closed is True
+
 
 class TestRetry:
     async def test_a_transient_failure_before_any_result_is_retried(self) -> None:

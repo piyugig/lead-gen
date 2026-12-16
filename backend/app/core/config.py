@@ -508,14 +508,28 @@ class GooglePlacesSection(Section):
     language_code: str = Field(default="en", min_length=2)
     # Process-wide cap on API requests per UTC day; 0 = no cap. Counted in memory,
     # so it restarts with the process -- a cost brake, not an accounting system.
-    # 33/day stays inside the Enterprise SKU's free 1,000 per month.
-    max_requests_per_day: int = Field(default=33, ge=0)
+    # 31/day keeps even a 31-day month (961) inside the Enterprise SKU's free
+    # 1,000 a month -- as long as the process is not restarted mid-day.
+    max_requests_per_day: int = Field(default=31, ge=0)
     # Retry/backoff for the idempotent search calls (429 and 5xx only).
     retry_max_attempts: int = Field(default=3, ge=1)
     retry_base_delay_s: float = Field(default=1.0, ge=0)
     retry_max_delay_s: float = Field(default=8.0, ge=0)
     retry_multiplier: float = Field(default=2.0, ge=1.0)
     retry_jitter: float = Field(default=0.2, ge=0.0, le=1.0)
+
+    @field_validator("api_key")
+    @classmethod
+    def _strip_the_key(cls, value: str) -> str:
+        """Trim a pasted key; refuse one with whitespace inside.
+
+        A trailing newline from a secret file would otherwise pass validation and
+        then make every request fail, because it is sent as a header.
+        """
+        key = value.strip()
+        if any(character.isspace() for character in key):
+            raise ValueError("google_places.api_key must not contain whitespace.")
+        return key
 
     @model_validator(mode="after")
     def _require_a_key_when_enabled(self) -> GooglePlacesSection:

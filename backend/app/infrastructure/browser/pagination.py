@@ -27,7 +27,7 @@ paging behaviour is observable rather than a black box.
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol, assert_never
 
@@ -117,7 +117,7 @@ async def paginate(
     *,
     limits: PaginationLimits,
     now: Callable[[], float] = time.monotonic,
-) -> AsyncIterator[PageSnapshot]:
+) -> AsyncGenerator[PageSnapshot]:
     """Stream one `PageSnapshot` per pagination step, until a stop condition.
 
     Args:

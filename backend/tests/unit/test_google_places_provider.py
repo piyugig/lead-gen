@@ -6,6 +6,7 @@ leaves the process and no key is needed.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from datetime import date
@@ -24,6 +25,7 @@ from app.core.exceptions import (
     NoResultsError,
     RateLimitError,
     ScraperError,
+    WebsiteUnreachableError,
 )
 from app.domain.entities import RawBusiness, SearchQuery
 from app.domain.enums import SourceType
@@ -306,3 +308,67 @@ class TestWiring:
         scraper = registry.get(SourceType.GOOGLE_PLACES)
         assert isinstance(scraper, GooglePlacesScraper)
         assert scraper.requires_browser is False
+
+
+class _DownHttp(_FakeHttp):
+    """Never reaches Google: every POST fails before an answer (DNS, connect)."""
+
+    async def post_json(
+        self, url: str, body: object, *, headers: dict[str, str] | None = None
+    ) -> HttpResponse:
+        self.requests.append((url, body, dict(headers or {})))
+        raise WebsiteUnreachableError("Could not reach places.test.")
+
+
+class TestBudgetChargesOnlyAnsweredRequests:
+    async def test_a_request_that_never_reached_google_is_refunded(self) -> None:
+        budget = DailyRequestBudget(2)
+        with pytest.raises(ExternalServiceError):
+            await _client(_DownHttp(), budget=budget).search("q", page_size=20)
+        assert budget.used == 0
+
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    async def test_a_turned_away_request_is_refunded(self, status: int) -> None:
+        budget = DailyRequestBudget(2)
+        with pytest.raises((RateLimitError, ExternalServiceError)):
+            await _client(_FakeHttp((status, {})), budget=budget).search("q", page_size=20)
+        assert budget.used == 0
+
+    @pytest.mark.parametrize(("status", "body"), [(200, {"places": []}), (400, {})])
+    async def test_an_answered_request_is_charged(self, status: int, body: Any) -> None:
+        budget = DailyRequestBudget(2)
+        with contextlib.suppress(ScraperError):
+            await _client(_FakeHttp((status, body)), budget=budget).search("q", page_size=20)
+        assert budget.used == 1
+
+    async def test_an_outage_with_retries_does_not_use_the_day_up(self) -> None:
+        # Before: three failed attempts spent three units of the daily cap.
+        budget = DailyRequestBudget(3)
+        client = _client(_DownHttp(), budget=budget)
+        for _ in range(5):
+            with pytest.raises(ExternalServiceError):
+                await client.search("q", page_size=20)
+        assert budget.used == 0
+
+    def test_a_refund_never_goes_below_zero_or_crosses_a_day(self) -> None:
+        today = [date(2026, 12, 16)]
+        budget = DailyRequestBudget(5, today=lambda: today[0])
+        budget.refund()
+        assert budget.used == 0
+        budget.take()
+        today[0] = date(2026, 12, 17)
+        budget.refund()  # yesterday's request does not credit today
+        assert budget.used == 0
+
+
+class TestApiKeyHygiene:
+    def test_surrounding_whitespace_is_stripped(self) -> None:
+        section = GooglePlacesSection(enabled=True, api_key="  AIzaKey123\n")
+        assert section.api_key == "AIzaKey123"
+
+    def test_whitespace_inside_the_key_is_refused(self) -> None:
+        with pytest.raises(ValidationError, match="whitespace"):
+            GooglePlacesSection(enabled=True, api_key="AIza Key")
+
+    def test_the_default_daily_cap_fits_a_31_day_month_in_the_free_tier(self) -> None:
+        assert GooglePlacesSection().max_requests_per_day * 31 <= 1000

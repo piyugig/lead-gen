@@ -127,3 +127,20 @@ class TestLinkingAndReading:
 
     async def test_an_unknown_job_has_no_leads(self, job_lead_repo: SqlJobLeadRepository) -> None:
         assert await job_lead_repo.list_for_job("nope") == []
+
+    async def test_count_for_job_counts_only_that_jobs_links(
+        self,
+        job_repo: SqlJobRepository,
+        lead_repo: SqlLeadRepository,
+        job_lead_repo: SqlJobLeadRepository,
+    ) -> None:
+        await job_repo.create(_job("job-1"))
+        await job_repo.create(_job("job-2"))
+        for ref in ("ref-a", "ref-b", "ref-c"):
+            lead = await lead_repo.upsert(_lead(ref))
+            assert lead.lead_id is not None
+            await job_lead_repo.link("job-1" if ref != "ref-c" else "job-2", lead.lead_id)
+
+        assert await job_lead_repo.count_for_job("job-1") == 2
+        assert await job_lead_repo.count_for_job("job-2") == 1
+        assert await job_lead_repo.count_for_job("nope") == 0

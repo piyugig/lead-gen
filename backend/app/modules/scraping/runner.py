@@ -123,6 +123,8 @@ class _SweepStats:
     """Mutable tallies threaded through an expanding sweep's phases."""
 
     skipped: int = 0
+    # Provider searches that failed in an area another provider still covered.
+    provider_failures: int = 0
     # Providers that hit an anti-bot wall, with the wall's message. A wall is
     # per-provider and per-IP: that provider sits out every later area, while the
     # others keep sweeping.
@@ -233,6 +235,10 @@ class SearchRunner:
         rows have no task behind them and would otherwise poll as "running" forever.
         A job that already found leads ends `PARTIAL` (its leads are stored and
         real); one that found none ends `FAILED` with `JOB_INTERRUPTED`.
+
+        The count is the larger of the stored progress and the leads actually linked
+        to the job: progress is flushed on a timer, so leads saved after the last
+        tick would otherwise be listed by `/results` but missing from the count.
         """
         try:
             stale = await self._job_repository.list_unfinished()
@@ -243,10 +249,15 @@ class SearchRunner:
         message = "Interrupted by a service restart."
         for job in stale:
             running = job if job.status is JobStatus.RUNNING else job.start(now)
-            if running.leads_found > 0:
-                final = running.complete_partial(
-                    now, leads_found=running.leads_found, message=message
+            found = running.leads_found
+            try:
+                found = max(found, await self._job_lead_repository.count_for_job(job.job_id))
+            except Exception:
+                logger.exception(
+                    "Could not count an interrupted job's leads.", extra={"job_id": job.job_id}
                 )
+            if found > 0:
+                final = running.complete_partial(now, leads_found=found, message=message)
             else:
                 final = running.fail(
                     now, error_code=ErrorCode.JOB_INTERRUPTED.value, error_message=message
@@ -681,7 +692,7 @@ class SearchRunner:
         """
         try:
             cancelled = await self._scrape_query_into(
-                job, query, work_queue, seen=seen, target=target, blocked=stats.blocked
+                job, query, work_queue, seen=seen, target=target, sweep=stats
             )
         except NoResultsError:
             cancelled = False  # covered, just empty
@@ -740,12 +751,13 @@ class SearchRunner:
                     f"({_blocked_summary(stats)}), so coverage is incomplete."
                 ),
             )
-        if stats.skipped:
+        if stats.skipped or stats.provider_failures:
             return _RunResult(
                 JobStatus.PARTIAL,
                 message=(
-                    f"Found {found} leads; {stats.skipped} localities were skipped "
-                    f"after errors or anti-bot blocks, so coverage is incomplete."
+                    f"Found {found} leads; {stats.skipped} localities were skipped and "
+                    f"{stats.provider_failures} provider searches failed after errors or "
+                    f"anti-bot blocks, so coverage is incomplete."
                 ),
             )
         return _RunResult(JobStatus.COMPLETED)
@@ -758,20 +770,41 @@ class SearchRunner:
         *,
         seen: set[Fingerprint] | None,
         target: int | None = None,
-        blocked: dict[SourceType, str] | None = None,
+        sweep: _SweepStats | None = None,
     ) -> bool:
         """Scrape every provider for one query, enqueuing each newly-built lead.
 
         Returns True if cancellation was observed mid-scrape. When `seen` is given,
         leads are deduplicated by fingerprint across calls -- how a whole-city
         search avoids counting a business found in two adjacent areas twice. Scraper
-        errors propagate to the caller, which decides what they mean for the job --
-        except an anti-bot wall when `blocked` is given (an expanding sweep): that
-        provider is recorded there and skipped from then on, and the remaining
-        providers still run for this query.
+        errors propagate to the caller, which decides what they mean for the job.
+
+        In an expanding sweep (`sweep` given) each provider is isolated instead: an
+        anti-bot wall benches that provider for the rest of the sweep, and any other
+        error (no results, a failed or rejected request) only ends that provider's
+        turn in this area -- the next provider still runs. Only when no provider got
+        through is an error raised: a real failure if there was one (the area is
+        skipped), else `NoResultsError` (the area is covered, just empty).
         """
+        if sweep is None:
+            for provider in query.providers:
+                cancelled = await self._stream_provider(
+                    job,
+                    self._scraper_registry.get(provider),
+                    query,
+                    work_queue,
+                    seen=seen,
+                    target=target,
+                )
+                if cancelled is not None:
+                    return cancelled
+            return False
+
+        succeeded = False
+        empty: NoResultsError | None = None
+        failures: list[AppError] = []
         for provider in query.providers:
-            if blocked is not None and provider in blocked:
+            if provider in sweep.blocked:
                 continue
             scraper = self._scraper_registry.get(provider)
             try:
@@ -779,8 +812,6 @@ class SearchRunner:
                     job, scraper, query, work_queue, seen=seen, target=target
                 )
             except _WALL_ERRORS as exc:
-                if blocked is None:
-                    raise
                 logger.warning(
                     "A provider was blocked while sweeping; it sits out the rest.",
                     extra={
@@ -789,10 +820,34 @@ class SearchRunner:
                         "code": exc.code.value,
                     },
                 )
-                blocked[provider] = exc.message
+                sweep.blocked[provider] = exc.message
                 continue
+            except NoResultsError as exc:
+                empty = exc  # covered for this provider, just nothing there
+                continue
+            except AppError as exc:
+                logger.warning(
+                    "A provider failed in this area; trying the next one.",
+                    extra={
+                        "provider": provider.value,
+                        "area": query.location,
+                        "code": exc.code.value,
+                    },
+                )
+                failures.append(exc)
+                continue
+            succeeded = True
             if cancelled is not None:
                 return cancelled
+
+        if failures and (succeeded or empty is not None):
+            # Another provider covered the area; the failed search still left a gap.
+            sweep.provider_failures += len(failures)
+            return False
+        if failures:
+            raise failures[0]
+        if not succeeded and empty is not None:
+            raise empty
         return False
 
     async def _stream_provider(
@@ -903,9 +958,17 @@ class SearchRunner:
             final = running.cancel(now)
         # The terminal write must land: a job left RUNNING is polled forever. A
         # locked SQLite (busy past its timeout) is transient, so retry briefly.
+        # It is conditional on the row still being RUNNING: if another process
+        # already closed this job (restart recovery during a rolling deploy), that
+        # outcome stands.
         for attempt in range(1, _FINALIZE_ATTEMPTS + 1):
             try:
-                await self._job_repository.update(final)
+                if not await self._job_repository.finish(final):
+                    logger.warning(
+                        "The job was already closed elsewhere; its final state was not written.",
+                        extra={"status": final.status.value, "leads_found": count},
+                    )
+                    return
                 break
             except Exception:
                 if attempt == _FINALIZE_ATTEMPTS:

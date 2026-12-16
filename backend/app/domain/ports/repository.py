@@ -111,6 +111,17 @@ class JobRepositoryPort(ABC):
         await self.update(job)
         return True
 
+    async def finish(self, job: SearchJob) -> bool:
+        """Write a job's terminal state, but only over a stored `RUNNING` row.
+
+        Returns False when the stored job has already left `RUNNING` (restart
+        recovery in another process closed it first), so this run's outcome never
+        overwrites that one. Adapters that can make the write conditional should
+        override this.
+        """
+        await self.update(job)
+        return True
+
     @abstractmethod
     async def get(self, job_id: str) -> SearchJob | None:
         """Return the job with this id, or `None` -- the `/search/{id}` read."""
@@ -151,6 +162,10 @@ class JobLeadRepositoryPort(ABC):
     @abstractmethod
     async def list_for_job(self, job_id: str) -> Sequence[Lead]:
         """Return the job's leads, in the order they were discovered."""
+
+    async def count_for_job(self, job_id: str) -> int:
+        """How many leads are linked to the job. Adapters should count in place."""
+        return len(await self.list_for_job(job_id))
 
 
 class LocationRepositoryPort(ABC):

@@ -64,6 +64,7 @@ logging:
   # from drowning the log file.
   quiet_paths:
     - "/api/v1/health"
+    - "/api/v1/health/live"
 
 database:
   # Relative sqlite paths are resolved against the project root.
@@ -313,9 +314,10 @@ google_places:
   # Pages per query, 20 places each. Google stops at 3 pages (60 places).
   max_pages: 3
   language_code: "en"
-  # Cap on API requests per UTC day across all jobs (0 = no cap). 33/day keeps a
-  # month inside the free 1,000. Raise it once billing is accepted.
-  max_requests_per_day: 33
+  # Cap on API requests per UTC day across all jobs (0 = no cap). 31/day keeps a
+  # month inside the free 1,000 -- counted in memory, so every restart grants a
+  # fresh day's worth. Raise it once billing is accepted.
+  max_requests_per_day: 31
   retry_max_attempts: 3
   retry_base_delay_s: 1.0
   retry_max_delay_s: 8.0

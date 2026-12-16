@@ -264,7 +264,9 @@ service and hands you an https address. It works behind a home connection with n
 public IP, and — importantly — it does **not** require exposing any port: the
 tunnel reaches your backend on `127.0.0.1`, exactly where it already listens.
 
-1. Start the backend as usual (`scripts\run.ps1`, or `docker compose up -d`).
+1. Start the backend as usual (`scripts\run.ps1`, or `docker compose up -d`). With
+   Docker, `.env` must first hold a signing secret, `LG_AUTH__MOCK_SECRET=` followed
+   by 32+ random characters (see DEPLOYMENT.md section 2), or compose refuses to start.
 2. **Turn authentication on.** The moment the backend is reachable from the
    internet, an open one means anyone who finds the address can read every lead in
    it. Set `LG_AUTH__ENABLED=true` and restart. This is a requirement, not advice.

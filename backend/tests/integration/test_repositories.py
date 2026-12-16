@@ -206,6 +206,88 @@ class TestLeadEmails:
         assert stored.primary_email is None
 
 
+class TestContactDetailsAreNotDowngraded:
+    async def test_a_list_card_rescrape_keeps_phone_website_and_address(
+        self, lead_repo: SqlLeadRepository
+    ) -> None:
+        # Run 1 had the detail page; run 2 only the list card (detail budget spent).
+        await lead_repo.upsert(
+            make_lead(
+                "ref-1",
+                phone=PhoneNumber("+919876543210"),
+                website=Website("https://acme.example"),
+                address="1 Main St",
+            )
+        )
+        stored = await lead_repo.upsert(make_lead("ref-1", name="Acme Dental Care"))
+
+        assert stored.name == "Acme Dental Care"
+        assert stored.phone == PhoneNumber("+919876543210")
+        assert stored.website == Website("https://acme.example")
+        assert stored.address == "1 Main St"
+
+    async def test_new_contact_details_still_replace_old_ones(
+        self, lead_repo: SqlLeadRepository
+    ) -> None:
+        await lead_repo.upsert(make_lead("ref-1", phone=PhoneNumber("+919876543210")))
+        stored = await lead_repo.upsert(make_lead("ref-1", phone=PhoneNumber("+919811111111")))
+        assert stored.phone == PhoneNumber("+919811111111")
+
+
+class TestWebsiteChange:
+    async def test_a_new_website_drops_the_old_sites_emails_and_socials(
+        self, lead_repo: SqlLeadRepository, database: Database
+    ) -> None:
+        await lead_repo.upsert(
+            make_lead("ref-1", website=Website("https://old.example")).enriched_with(
+                (EmailAddress("info@old.example"),), socials={"facebook": "https://fb.com/old"}
+            )
+        )
+        # Run 2: a different site, which could not be enriched this time.
+        stored = await lead_repo.upsert(
+            make_lead("ref-1", website=Website("https://new.example")).enrichment_failed()
+        )
+
+        assert stored.website == Website("https://new.example")
+        assert stored.emails == ()
+        assert stored.socials == {}
+        assert stored.status is LeadStatus.ENRICHMENT_FAILED  # not ENRICHED for the new site
+        async with database.session() as session:
+            flat = (
+                await session.execute(select(LeadORM.email).where(LeadORM.id == stored.lead_id))
+            ).scalar_one()
+        assert flat is None
+
+    async def test_a_new_website_with_emails_takes_them(self, lead_repo: SqlLeadRepository) -> None:
+        await lead_repo.upsert(
+            make_lead("ref-1", website=Website("https://old.example")).enriched_with(
+                (EmailAddress("info@old.example"),), socials={}
+            )
+        )
+        stored = await lead_repo.upsert(
+            make_lead("ref-1", website=Website("https://new.example")).enriched_with(
+                (EmailAddress("hi@new.example"),), socials={}
+            )
+        )
+        assert stored.emails == (EmailAddress("hi@new.example"),)
+
+    @pytest.mark.parametrize("again", ["https://acme.example", "https://ACME.example/", None])
+    async def test_the_same_or_a_missing_website_keeps_the_enrichment(
+        self, lead_repo: SqlLeadRepository, again: str | None
+    ) -> None:
+        await lead_repo.upsert(
+            make_lead("ref-1", website=Website("https://acme.example")).enriched_with(
+                (EmailAddress("info@acme.example"),), socials={"facebook": "https://fb.com/acme"}
+            )
+        )
+        rescraped = make_lead("ref-1", website=Website(again) if again else None)
+        stored = await lead_repo.upsert(rescraped.enrichment_failed())
+
+        assert stored.emails == (EmailAddress("info@acme.example"),)
+        assert stored.socials == {"facebook": "https://fb.com/acme"}
+        assert stored.status is LeadStatus.ENRICHED
+
+
 class TestLeadQueries:
     async def test_get_by_id_and_fingerprint_return_none_when_absent(
         self, lead_repo: SqlLeadRepository
@@ -289,6 +371,36 @@ class TestJobRepository:
 
         recent = await job_repo.list_recent(limit=10)
         assert [job.job_id for job in recent] == ["job-2", "job-1"]
+
+
+class TestJobFinish:
+    async def test_the_final_write_lands_only_over_a_running_row(
+        self, job_repo: SqlJobRepository
+    ) -> None:
+        await job_repo.create(make_job())
+        running = make_job().start(_NOW)
+        await job_repo.update(running)
+        # Another process (restart recovery) closed it first.
+        recovered = running.report_progress(4).complete_partial(
+            _NOW, leads_found=4, message="Interrupted by a service restart."
+        )
+        await job_repo.update(recovered)
+
+        late = running.fail(_NOW, error_code="INTERNAL_ERROR", error_message="late")
+        assert await job_repo.finish(late) is False
+        fetched = await job_repo.get("job-1")
+        assert fetched is not None
+        assert fetched.status is JobStatus.PARTIAL
+        assert fetched.leads_found == 4
+
+    async def test_a_running_job_is_finished(self, job_repo: SqlJobRepository) -> None:
+        await job_repo.create(make_job())
+        running = make_job().start(_NOW)
+        await job_repo.update(running)
+        assert await job_repo.finish(running.complete(_NOW, leads_found=2)) is True
+        fetched = await job_repo.get("job-1")
+        assert fetched is not None
+        assert fetched.status is JobStatus.COMPLETED
 
 
 class TestJobProgressWrite:

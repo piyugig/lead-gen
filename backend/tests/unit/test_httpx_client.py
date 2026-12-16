@@ -9,16 +9,24 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import ipaddress
+import time
+import zlib
 
 import httpcore
 import httpx
 import pytest
 
+from app.common.retry import RetryPolicy, retry_async
 from app.core.config import Settings
 from app.core.exceptions import WebsiteUnreachableError
 from app.domain.ports.http_client import HttpResponse
 from app.infrastructure.http import HttpxClient
-from app.infrastructure.http.httpx_client import _BlockedHostError, _GuardedBackend
+from app.infrastructure.http.httpx_client import (
+    _BlockedHostError,
+    _GuardedBackend,
+    _require_public_address,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -558,3 +566,344 @@ class TestPostJson:
                 await client.post_json("https://api.test/search", {})
         finally:
             await client.aclose()
+
+
+class TestBlockedHostIsNotRetried:
+    @pytest.mark.parametrize("url", ["http://10.0.0.5/", "http://169.254.169.254/"])
+    async def test_a_blocked_host_gets_exactly_one_attempt(self, url: str) -> None:
+        client = HttpxClient(user_agent="ua", request_timeout_ms=1000, block_private_networks=True)
+        attempts = 0
+        slept: list[float] = []
+
+        async def attempt() -> object:
+            nonlocal attempts
+            attempts += 1
+            return await client.get(url)
+
+        async def record_sleep(delay: float) -> None:
+            slept.append(delay)
+
+        try:
+            with pytest.raises(WebsiteUnreachableError) as caught:
+                await retry_async(
+                    attempt,
+                    policy=RetryPolicy(
+                        max_attempts=3,
+                        base_delay_seconds=1,
+                        max_delay_seconds=1,
+                        multiplier=1.0,
+                        jitter=0,
+                    ),
+                    sleep=record_sleep,
+                )
+        finally:
+            await client.aclose()
+        assert caught.value.retryable is False
+        assert attempts == 1
+        assert slept == []
+
+
+def _capped(handler: object) -> HttpxClient:
+    return HttpxClient(
+        user_agent="ua",
+        request_timeout_ms=1000,
+        transport=httpx.MockTransport(handler),  # type: ignore[arg-type]
+        max_body_bytes=100_000,
+    )
+
+
+class TestContentEncodingTokens:
+    @pytest.mark.parametrize("encoding", ["none", "UTF-8", "binary", "identity", "Identity, none"])
+    async def test_a_non_compression_token_is_read_as_is(self, encoding: str) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": encoding},
+                content=_streamed(b"<a href='mailto:hi@shop.com'>mail</a>"),  # type: ignore[arg-type]
+            )
+
+        client = _capped(handler)
+        try:
+            response = await client.get("https://shop.test/")
+        finally:
+            await client.aclose()
+        assert "hi@shop.com" in response.text
+
+    async def test_a_coding_list_is_undone(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip, identity"},
+                content=_streamed(gzip.compress(b"<p>hi@shop.com</p>")),  # type: ignore[arg-type]
+            )
+
+        client = _capped(handler)
+        try:
+            response = await client.get("https://shop.test/")
+        finally:
+            await client.aclose()
+        assert "hi@shop.com" in response.text
+
+    async def test_an_unreadable_coding_fails_the_fetch_instead_of_reading_empty(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "br"},
+                content=_streamed(b"\x1b\x00\x00"),  # type: ignore[arg-type]
+            )
+
+        client = _capped(handler)
+        try:
+            with pytest.raises(WebsiteUnreachableError) as caught:
+                await client.get("https://shop.test/")
+        finally:
+            await client.aclose()
+        assert caught.value.retryable is False
+
+
+class TestCompressedInputIsBounded:
+    async def test_bytes_after_the_gzip_stream_are_never_read(self) -> None:
+        pulled = 0
+
+        async def body() -> object:
+            nonlocal pulled
+            pulled += 1
+            yield gzip.compress(b"<p>hi@shop.com</p>")
+            for _ in range(10_000):  # ~160 MB of junk after the stream ends
+                pulled += 1
+                yield b"\x00" * 16_384
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                content=body(),  # type: ignore[arg-type]
+            )
+
+        client = _capped(handler)
+        try:
+            response = await client.get("https://shop.test/")
+        finally:
+            await client.aclose()
+        assert "hi@shop.com" in response.text
+        assert pulled <= 2
+
+    async def test_compressed_input_that_inflates_to_nothing_is_capped(self) -> None:
+        # Raw deflate made of empty stored blocks: endless input, zero output.
+        empty_blocks = b"\x00\x00\x00\xff\xff" * 3_000
+        pulled = 0
+
+        async def body() -> object:
+            nonlocal pulled
+            for _ in range(1_000):  # 15 MB on the wire
+                pulled += 1
+                yield empty_blocks
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "deflate"},
+                content=body(),  # type: ignore[arg-type]
+            )
+
+        client = _capped(handler)
+        try:
+            await client.get("https://shop.test/")
+        finally:
+            await client.aclose()
+        assert pulled * len(empty_blocks) < 100_000 + 64 * 1024 + len(empty_blocks)
+
+    async def test_raw_deflate_whose_first_chunk_is_one_byte_decodes(self) -> None:
+        compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        data = compressor.compress(b"<p>hi@shop.com</p>") + compressor.flush()
+
+        async def body() -> object:
+            yield data[:1]
+            yield data[1:]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "deflate"},
+                content=body(),  # type: ignore[arg-type]
+            )
+
+        client = _capped(handler)
+        try:
+            response = await client.get("https://shop.test/")
+        finally:
+            await client.aclose()
+        assert "hi@shop.com" in response.text
+
+
+class TestAddressRules:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://127.1/",
+            "http://0x7f.0.0.1/",
+            "http://127.0.0。1/",
+            "http://2130706433/",
+            "http://017.0.0.1/",
+            "http://[::1.2.3.4]/",
+            "http://[::ffff:0:a00:5]/",
+            "http://[fec0::1]/",
+            "http://[::ffff:127.0.0.1]/",
+        ],
+    )
+    async def test_an_internal_address_in_any_spelling_is_refused_behind_a_proxy(
+        self, url: str
+    ) -> None:
+        sent: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(str(request.url))
+            return httpx.Response(200)
+
+        # The transport stands in for the proxy: only the URL check guards it.
+        client = HttpxClient(
+            user_agent="ua",
+            request_timeout_ms=1000,
+            transport=httpx.MockTransport(handler),
+            block_private_networks=True,
+        )
+        try:
+            with pytest.raises(WebsiteUnreachableError):
+                await client.get(url)
+        finally:
+            await client.aclose()
+        assert sent == []
+
+    @pytest.mark.parametrize("address", ["64:ff9b::808:808", "::ffff:8.8.8.8", "8.8.8.8"])
+    def test_a_public_ipv4_behind_nat64_or_mapping_is_allowed(self, address: str) -> None:
+        _require_public_address("site.example", ipaddress.ip_address(address))
+
+    @pytest.mark.parametrize("address", ["64:ff9b::a00:5", "64:ff9b::7f00:1", "64:ff9b:1::808:808"])
+    def test_an_internal_ipv4_behind_nat64_is_refused(self, address: str) -> None:
+        with pytest.raises(_BlockedHostError):
+            _require_public_address("site.example", ipaddress.ip_address(address))
+
+
+class TestRedirectLimit:
+    async def test_a_ten_hop_redirect_chain_is_followed(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            hop = int(request.url.path.strip("/") or "0")
+            if hop < 10:
+                return httpx.Response(302, headers={"location": f"/{hop + 1}"})
+            return httpx.Response(200, headers={"content-type": "text/html"}, text="end")
+
+        client = HttpxClient(
+            user_agent="ua",
+            request_timeout_ms=1000,
+            transport=httpx.MockTransport(handler),
+            block_private_networks=True,
+        )
+        try:
+            response = await client.get("http://93.184.215.14/0")
+        finally:
+            await client.aclose()
+        assert response.text == "end"
+        assert response.url == "http://93.184.215.14/10"
+
+
+class TestEnvironmentProxies:
+    async def test_environment_proxies_are_honoured_with_the_guard_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delenv(name.lower(), raising=False)
+        monkeypatch.setenv("HTTPS_PROXY", "http://egress.example:3128")
+        monkeypatch.setenv("NO_PROXY", "intranet.example")
+
+        client = HttpxClient(user_agent="ua", request_timeout_ms=1000, block_private_networks=True)
+        try:
+            default_pool = client._client._transport._pool  # type: ignore[attr-defined]
+            mounts = client._client._mounts  # type: ignore[attr-defined]
+            pools = {
+                pattern.pattern: getattr(transport, "_pool", None)
+                for pattern, transport in mounts.items()
+            }
+        finally:
+            await client.aclose()
+        assert isinstance(default_pool._network_backend, _GuardedBackend)
+        assert isinstance(pools["https://"], httpcore.AsyncHTTPProxy)
+        bypass = next(pool for pattern, pool in pools.items() if "intranet.example" in pattern)
+        assert isinstance(bypass._network_backend, _GuardedBackend)
+
+    async def test_no_environment_proxy_means_no_mounts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delenv(name.lower(), raising=False)
+        client = HttpxClient(user_agent="ua", request_timeout_ms=1000, block_private_networks=True)
+        try:
+            assert client._client._mounts == {}  # type: ignore[attr-defined]
+        finally:
+            await client.aclose()
+
+
+class _DelayedBackend(httpcore.AsyncNetworkBackend):
+    """A dialer where each address takes its own time to connect (or never does)."""
+
+    def __init__(self, delays: dict[str, float]) -> None:
+        self.dialed: list[str] = []
+        self.cancelled: list[str] = []
+        self._delays = delays
+
+    async def connect_tcp(self, host: str, port: int, **_kwargs: object) -> object:  # type: ignore[override]
+        self.dialed.append(host)
+        try:
+            await asyncio.sleep(self._delays.get(host, 0))
+        except asyncio.CancelledError:
+            self.cancelled.append(host)
+            raise
+        return host
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+
+class TestHappyEyeballs:
+    async def test_a_dead_ipv6_address_costs_a_stagger_not_a_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _fake_dns(monkeypatch, "2606:2800:220:1::1", "93.184.215.14")
+        inner = _DelayedBackend({"2606:2800:220:1::1": 60})  # blackholed
+        started = time.monotonic()
+        stream = await _GuardedBackend(inner).connect_tcp("shop.example", 443, timeout=10)
+        elapsed = time.monotonic() - started
+
+        assert stream == "93.184.215.14"
+        assert elapsed < 2
+        assert inner.cancelled == ["2606:2800:220:1::1"]  # the loser is torn down
+
+    async def test_families_are_interleaved(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _fake_dns(monkeypatch, "2606:2800:220:1::1", "2606:2800:220:1::2", "93.184.215.14")
+        inner = _DelayedBackend({"2606:2800:220:1::1": 60, "93.184.215.14": 60})
+        stream = await _GuardedBackend(inner).connect_tcp("shop.example", 443, timeout=10)
+        assert inner.dialed == ["2606:2800:220:1::1", "93.184.215.14", "2606:2800:220:1::2"]
+        assert stream == "2606:2800:220:1::2"
+
+    async def test_one_timeout_covers_the_lookup_and_every_attempt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _fake_dns(monkeypatch, "93.184.215.14", "93.184.215.15")
+        inner = _DelayedBackend({"93.184.215.14": 60, "93.184.215.15": 60})
+        started = time.monotonic()
+        with pytest.raises(httpcore.ConnectTimeout):
+            await _GuardedBackend(inner).connect_tcp("shop.example", 443, timeout=0.5)
+        assert time.monotonic() - started < 2
+        assert sorted(inner.cancelled) == ["93.184.215.14", "93.184.215.15"]
+
+    async def test_a_slow_lookup_counts_against_the_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def slow_getaddrinfo(*_args: object, **_kwargs: object) -> list[object]:
+            await asyncio.sleep(60)
+            return []
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", slow_getaddrinfo)
+        with pytest.raises(httpcore.ConnectTimeout):
+            await _GuardedBackend(_DelayedBackend({})).connect_tcp("shop.example", 443, timeout=0.2)
