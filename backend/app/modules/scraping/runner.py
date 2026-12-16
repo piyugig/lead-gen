@@ -40,7 +40,7 @@ import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
 from functools import partial
@@ -59,7 +59,7 @@ from app.core.exceptions import (
 )
 from app.core.logging_config import get_logger
 from app.domain.entities import GeoPoint, Lead, Location, RawBusiness, SearchJob, SearchQuery
-from app.domain.enums import JobStatus
+from app.domain.enums import JobStatus, SourceType
 from app.domain.errors import InvalidFingerprintError, InvalidLeadError
 from app.domain.ports.enricher import EnricherPort
 from app.domain.ports.repository import (
@@ -74,6 +74,13 @@ from app.modules.scraping.lead_builder import build_lead
 from app.modules.scraping.registry import ScraperRegistry
 
 logger = get_logger(__name__)
+
+# How many times the terminal job-state write is attempted before giving up.
+_FINALIZE_ATTEMPTS = 3
+
+# Errors meaning "this provider cannot go on from here": an anti-bot wall, or a
+# client-executed provider whose browser went away. Per provider, never per area.
+_WALL_ERRORS = (CaptchaDetectedError, BlockedByTargetError, ClientScrapeUnavailableError)
 
 # The per-search phone region ("91"/"1") also tells the location catalogue which
 # country's rows to expand over -- there is no country column, so it is inferred
@@ -95,7 +102,8 @@ class _AreaOutcome(Enum):
     """How scraping one locality ended, from the sweep's point of view."""
 
     SCRAPED = auto()  # covered (leads added, or cleanly empty)
-    SKIPPED = auto()  # an error or anti-bot wall -- that one area only
+    SKIPPED = auto()  # a scrape error -- that one area only
+    BLOCKED = auto()  # an anti-bot wall: every further area would hit it too
     CANCELLED = auto()
 
 
@@ -106,6 +114,7 @@ class _Stop(Enum):
     EXHAUSTED = auto()  # ran out of reachable areas
     TIME_BUDGET = auto()  # hit the wall-clock safety stop
     AREA_CAP = auto()  # hit the absolute area ceiling
+    BLOCKED = auto()  # the target (Google) blocked us; more areas only deepen it
     CANCELLED = auto()
 
 
@@ -114,6 +123,10 @@ class _SweepStats:
     """Mutable tallies threaded through an expanding sweep's phases."""
 
     skipped: int = 0
+    # Providers that hit an anti-bot wall, with the wall's message. A wall is
+    # per-provider and per-IP: that provider sits out every later area, while the
+    # others keep sweeping.
+    blocked: dict[SourceType, str] = field(default_factory=dict)
 
 
 class _Counter:
@@ -212,6 +225,41 @@ class SearchRunner:
                     "enrichment_budget": self._config.global_enrichment_concurrency,
                 },
             )
+
+    async def recover_interrupted(self) -> int:
+        """Close out jobs a previous process left `PENDING`/`RUNNING`. Call before `start`.
+
+        The run queue is in memory, so after a crash, an OOM kill or a restart those
+        rows have no task behind them and would otherwise poll as "running" forever.
+        A job that already found leads ends `PARTIAL` (its leads are stored and
+        real); one that found none ends `FAILED` with `JOB_INTERRUPTED`.
+        """
+        try:
+            stale = await self._job_repository.list_unfinished()
+        except Exception:  # never block startup on this cleanup
+            logger.exception("Could not read unfinished jobs; skipping recovery.")
+            return 0
+        now = self._clock()
+        message = "Interrupted by a service restart."
+        for job in stale:
+            running = job if job.status is JobStatus.RUNNING else job.start(now)
+            if running.leads_found > 0:
+                final = running.complete_partial(
+                    now, leads_found=running.leads_found, message=message
+                )
+            else:
+                final = running.fail(
+                    now, error_code=ErrorCode.JOB_INTERRUPTED.value, error_message=message
+                )
+            try:
+                await self._job_repository.update(final)
+            except Exception:
+                logger.exception(
+                    "Could not close an interrupted job.", extra={"job_id": job.job_id}
+                )
+        if stale:
+            logger.warning("Closed jobs interrupted by a restart.", extra={"count": len(stale)})
+        return len(stale)
 
     async def stop(self) -> None:
         """Stop the dispatcher and cancel every in-flight job. A shutdown hook.
@@ -491,9 +539,11 @@ class SearchRunner:
             return _RunResult(JobStatus.CANCELLED)
 
         # The exact requested location first -- its own query, not an area anchor.
-        origin_outcome = await self._scrape_area(job, query, work_queue, seen, stats)
+        origin_outcome = await self._scrape_area(job, query, work_queue, seen, stats, target)
         if origin_outcome is _AreaOutcome.CANCELLED:
             return _RunResult(JobStatus.CANCELLED)
+        if origin_outcome is _AreaOutcome.BLOCKED:
+            return self._expansion_result(len(seen), target, _Stop.BLOCKED, stats)
 
         origin = await self._resolve_origin(query, country)
         if origin is None:
@@ -590,10 +640,15 @@ class SearchRunner:
                 if limit_stop is not None:
                     return limit_stop
                 searched.add(area.key)
+                # Each area keeps the full result count: nearby areas overlap, so
+                # many results are duplicates already in `seen`. The sweep instead
+                # stops the area's stream the moment the target is reached.
                 area_query = replace(query, location=_area_term(area), expand=False)
-                outcome = await self._scrape_area(job, area_query, work_queue, seen, stats)
+                outcome = await self._scrape_area(job, area_query, work_queue, seen, stats, target)
                 if outcome is _AreaOutcome.CANCELLED:
                     return _Stop.CANCELLED
+                if outcome is _AreaOutcome.BLOCKED:
+                    return _Stop.BLOCKED
         return _Stop.TARGET_MET
 
     def _limit_stop(self, job: SearchJob, searched: set[str], started: float) -> _Stop | None:
@@ -613,17 +668,23 @@ class SearchRunner:
         work_queue: asyncio.Queue[Lead],
         seen: set[Fingerprint],
         stats: _SweepStats,
+        target: int,
     ) -> _AreaOutcome:
         """Scrape one location, folding its unique leads into `seen`.
 
-        An empty area still counts as covered; an anti-bot wall or any scrape error
-        only skips that area (tallied in `stats`), so one bad locality never sinks
-        the whole sweep -- the resilience the single-area path deliberately lacks.
+        An empty area still counts as covered, and a scrape error only skips that
+        area (tallied in `stats`), so one bad locality never sinks the whole sweep.
+        An anti-bot wall is different: it is per-IP, not per-area, so the provider
+        that hit it sits out every later area (recorded in `stats.blocked`) while
+        the other providers carry on. Only once every provider of the search is
+        walled does the sweep stop (BLOCKED).
         """
         try:
-            cancelled = await self._scrape_query_into(job, query, work_queue, seen=seen)
+            cancelled = await self._scrape_query_into(
+                job, query, work_queue, seen=seen, target=target, blocked=stats.blocked
+            )
         except NoResultsError:
-            return _AreaOutcome.SCRAPED  # covered, just empty
+            cancelled = False  # covered, just empty
         except AppError as exc:
             logger.warning(
                 "Skipping an area after a scrape error.",
@@ -637,7 +698,11 @@ class SearchRunner:
             )
             stats.skipped += 1
             return _AreaOutcome.SKIPPED
-        return _AreaOutcome.CANCELLED if cancelled else _AreaOutcome.SCRAPED
+        if cancelled:
+            return _AreaOutcome.CANCELLED
+        if all(provider in stats.blocked for provider in query.providers):
+            return _AreaOutcome.BLOCKED
+        return _AreaOutcome.SCRAPED
 
     def _expansion_result(
         self, found: int, target: int, stop: _Stop, stats: _SweepStats
@@ -647,6 +712,14 @@ class SearchRunner:
             return _RunResult(JobStatus.CANCELLED)
         if stop is _Stop.TARGET_MET:
             return _RunResult(JobStatus.COMPLETED)
+        if stop is _Stop.BLOCKED:
+            return _RunResult(
+                JobStatus.PARTIAL,
+                message=(
+                    f"Found {found} of {target} requested leads before the search was "
+                    f"blocked ({_blocked_summary(stats)}); stopped early."
+                ),
+            )
         if stop in (_Stop.TIME_BUDGET, _Stop.AREA_CAP):
             reason = "time budget" if stop is _Stop.TIME_BUDGET else "area limit"
             return _RunResult(
@@ -659,6 +732,14 @@ class SearchRunner:
         # EXHAUSTED: every reachable area was searched. Clean -> COMPLETED (there
         # were simply no more businesses to find); with skips -> PARTIAL (coverage
         # was incomplete because some areas were blocked).
+        if stats.blocked:
+            return _RunResult(
+                JobStatus.PARTIAL,
+                message=(
+                    f"Found {found} leads; some providers were blocked part-way "
+                    f"({_blocked_summary(stats)}), so coverage is incomplete."
+                ),
+            )
         if stats.skipped:
             return _RunResult(
                 JobStatus.PARTIAL,
@@ -676,23 +757,68 @@ class SearchRunner:
         work_queue: asyncio.Queue[Lead],
         *,
         seen: set[Fingerprint] | None,
+        target: int | None = None,
+        blocked: dict[SourceType, str] | None = None,
     ) -> bool:
         """Scrape every provider for one query, enqueuing each newly-built lead.
 
         Returns True if cancellation was observed mid-scrape. When `seen` is given,
         leads are deduplicated by fingerprint across calls -- how a whole-city
         search avoids counting a business found in two adjacent areas twice. Scraper
-        errors propagate to the caller, which decides what they mean for the job.
+        errors propagate to the caller, which decides what they mean for the job --
+        except an anti-bot wall when `blocked` is given (an expanding sweep): that
+        provider is recorded there and skipped from then on, and the remaining
+        providers still run for this query.
         """
         for provider in query.providers:
+            if blocked is not None and provider in blocked:
+                continue
             scraper = self._scraper_registry.get(provider)
-            # Held for this provider's stream only, then released before the next
-            # provider -- so a job scraping [google_maps, open_street_map] does not
-            # sit on the scarce browser slot while doing browser-free work. An
-            # expanding sweep calls this once per locality, so two expanding jobs
-            # interleave area by area instead of one waiting out the other's sweep.
-            async with self._scrape_slot(scraper):
-                async for business in scraper.scrape(query, job_id=job.job_id):
+            try:
+                cancelled = await self._stream_provider(
+                    job, scraper, query, work_queue, seen=seen, target=target
+                )
+            except _WALL_ERRORS as exc:
+                if blocked is None:
+                    raise
+                logger.warning(
+                    "A provider was blocked while sweeping; it sits out the rest.",
+                    extra={
+                        "provider": provider.value,
+                        "area": query.location,
+                        "code": exc.code.value,
+                    },
+                )
+                blocked[provider] = exc.message
+                continue
+            if cancelled is not None:
+                return cancelled
+        return False
+
+    async def _stream_provider(
+        self,
+        job: SearchJob,
+        scraper: ScraperPort,
+        query: SearchQuery,
+        work_queue: asyncio.Queue[Lead],
+        *,
+        seen: set[Fingerprint] | None,
+        target: int | None,
+    ) -> bool | None:
+        """Stream one provider into the queue.
+
+        Returns True on cancellation, False once the sweep target is reached (stop
+        every provider), or None when this provider simply ran out.
+        """
+        # Held for this provider's stream only, then released before the next
+        # provider -- so a job scraping [google_maps, open_street_map] does not
+        # sit on the scarce browser slot while doing browser-free work. An
+        # expanding sweep calls this once per locality, so two expanding jobs
+        # interleave area by area instead of one waiting out the other's sweep.
+        async with self._scrape_slot(scraper):
+            stream = scraper.scrape(query, job_id=job.job_id)
+            try:
+                async for business in stream:
                     if job.job_id in self._cancelled:
                         return True
                     lead = self._build(business, query.country_code)
@@ -703,7 +829,17 @@ class SearchRunner:
                             continue
                         seen.add(lead.fingerprint)
                     await work_queue.put(lead)
-        return False
+                    if target is not None and seen is not None and len(seen) >= target:
+                        # The sweep has what it asked for: stop this provider
+                        # now rather than paginating the rest of the area.
+                        return False
+            finally:
+                # Close the provider's stream deterministically so its browser
+                # page is released now, not whenever the generator is collected.
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    await aclose()
+        return None
 
     def _scrape_slot(self, scraper: ScraperPort) -> asyncio.Semaphore:
         """The concurrency pool this provider must hold a slot in while it streams.
@@ -742,7 +878,9 @@ class SearchRunner:
             if current != last:
                 last = current
                 try:
-                    await self._job_repository.update(job.report_progress(current))
+                    # Conditional: if another process already closed this job (restart
+                    # recovery during a rolling deploy), a tick must not reopen it.
+                    await self._job_repository.update_progress(job.report_progress(current))
                 except Exception:  # a transient write must not kill progress reporting
                     logger.exception("Progress update failed.")
 
@@ -763,7 +901,21 @@ class SearchRunner:
             )
         else:  # CANCELLED
             final = running.cancel(now)
-        await self._job_repository.update(final)
+        # The terminal write must land: a job left RUNNING is polled forever. A
+        # locked SQLite (busy past its timeout) is transient, so retry briefly.
+        for attempt in range(1, _FINALIZE_ATTEMPTS + 1):
+            try:
+                await self._job_repository.update(final)
+                break
+            except Exception:
+                if attempt == _FINALIZE_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Writing the job's final state failed; retrying.",
+                    extra={"attempt": attempt},
+                    exc_info=True,
+                )
+                await self._sleep(attempt * 2.0)
         logger.info(
             "Job finished.",
             extra={"status": final.status.value, "leads_found": count},
@@ -780,3 +932,10 @@ class SearchRunner:
             # makes logging raise, so the business name is logged as ``business``.
             logger.debug("Skipping an unbuildable business.", extra={"business": business.name})
             return None
+
+
+def _blocked_summary(stats: _SweepStats) -> str:
+    """The walled providers and their messages, for a job's final message."""
+    if not stats.blocked:
+        return "anti-bot wall"
+    return "; ".join(f"{provider.value}: {message}" for provider, message in stats.blocked.items())

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 
@@ -97,6 +98,8 @@ class GoogleMapsScraper(ScraperPort):
         retry_policy: RetryPolicy,
         detail_fetch_enabled: bool = False,
         detail_fetch_max: int = 60,
+        detail_fetch_budget_s: float = 90.0,
+        monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter_source: Callable[[], float] = _default_jitter,
     ) -> None:
@@ -108,6 +111,12 @@ class GoogleMapsScraper(ScraperPort):
         # fetches per scrape (bounding both time and request volume against Google).
         self._detail_fetch_enabled = detail_fetch_enabled
         self._detail_fetch_max = detail_fetch_max
+        # Cap on the time spent inside detail fetches per scrape (paging time is not
+        # counted). Each fetch can take up to two navigation timeouts, and the paging
+        # stream is paused meanwhile, so without this one area could run for many
+        # minutes and blow straight through the job's time budget.
+        self._detail_fetch_budget_s = detail_fetch_budget_s
+        self._monotonic = monotonic
         self._sleep = sleep
         self._jitter_source = jitter_source
 
@@ -232,11 +241,21 @@ class GoogleMapsScraper(ScraperPort):
             return
 
         fetched = 0
+        # Only time spent on detail pages counts against the budget; list paging
+        # (navigation, scrolling) has its own limit and must not use this one up.
+        spent = 0.0
         async for business in businesses:
             place_url = business.extra.get("place_url")
-            if not business.raw_phone and place_url and fetched < self._detail_fetch_max:
+            if (
+                not business.raw_phone
+                and place_url
+                and fetched < self._detail_fetch_max
+                and spent < self._detail_fetch_budget_s
+            ):
                 fetched += 1
+                started = self._monotonic()
                 business = await self._fill_from_detail(business, place_url)
+                spent += self._monotonic() - started
             yield business
 
     async def _fill_from_detail(self, business: RawBusiness, place_url: str) -> RawBusiness:

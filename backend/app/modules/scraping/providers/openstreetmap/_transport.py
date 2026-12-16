@@ -14,7 +14,12 @@ mapping in one place and out of the two callers:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import math
+import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 from app.core.exceptions import (
@@ -67,3 +72,34 @@ async def fetch_json(http_client: HttpClientPort, url: str, *, service: str) -> 
         raise ParseError(
             f"{service} returned a malformed JSON body.", details={"service": service}, cause=exc
         ) from exc
+
+
+class RequestThrottle:
+    """Spaces requests to one upstream at least `min_interval_s` apart, process-wide.
+
+    Nominatim's usage policy allows at most one request per second, and Overpass
+    rate-limits by IP. Parallel jobs and an expanding sweep otherwise fire bursts
+    that earn 429s or an IP ban, after which every area comes back empty. Callers
+    hold `slot()` around the request: request *starts* are spaced at least the
+    interval apart. The lock is held only while waiting for the start time, never
+    for the request itself, so one slow response cannot stall every other job.
+    """
+
+    def __init__(self, min_interval_s: float) -> None:
+        self._min_interval_s = min_interval_s
+        self._lock = asyncio.Lock()
+        self._last_start = -math.inf
+
+    @contextlib.asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        async with self._lock:
+            wait = self._last_start + self._min_interval_s - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_start = time.monotonic()
+        yield
+
+
+# Shared by every geocoder/client instance in the process (one IP, one budget).
+NOMINATIM_THROTTLE = RequestThrottle(min_interval_s=1.1)
+OVERPASS_THROTTLE = RequestThrottle(min_interval_s=1.0)

@@ -11,6 +11,15 @@ and review count stay real numbers so they sort and filter numerically.
 
 openpyxl ships no type stubs; it is wrapped entirely behind `to_xlsx(...) -> bytes`
 here, so its untyped internals never leak into the typed codebase.
+
+Scraped text is untrusted, so both formats sanitise it:
+
+* **XLSX** -- control characters openpyxl refuses (``\x00``-``\x1f`` bar tab/LF/CR)
+  are removed, or one odd business name would fail the whole export; and a value
+  starting with ``=`` is stored as plain text, never as a live formula.
+* **CSV** -- a free-text value starting with ``= + - @`` (or tab/CR) is prefixed
+  with ``'`` so a spreadsheet opening the file shows it rather than evaluating it
+  (CSV/formula injection). Emails included; only the E.164 phone is left as-is.
 """
 
 from __future__ import annotations
@@ -20,6 +29,7 @@ import io
 from collections.abc import Sequence
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 from app.domain.entities import Lead
 from app.domain.ports.exporter import ExporterPort
@@ -48,6 +58,22 @@ _HEADER: tuple[str, ...] = (
 # Digit-string columns Excel would otherwise coerce to a number; kept as text.
 _TEXT_COLUMNS: tuple[str, ...] = ("phone", "postal_code", "source_ref")
 
+# 1-based column numbers of `_TEXT_COLUMNS`, for the XLSX writer.
+_TEXT_COLUMN_INDEXES: frozenset[int] = frozenset(_HEADER.index(name) + 1 for name in _TEXT_COLUMNS)
+
+# A leading character a spreadsheet would read as the start of a formula.
+_FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value: str) -> str:
+    """Neutralise a free-text value a spreadsheet would otherwise evaluate."""
+    return f"'{value}" if value.startswith(_FORMULA_TRIGGERS) else value
+
+
+def _xlsx_safe(value: object) -> object:
+    """Strip the control characters openpyxl rejects from a string cell value."""
+    return ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value
+
 
 class LeadExporter(ExporterPort):
     """Renders leads to a CSV or an XLSX document."""
@@ -64,10 +90,19 @@ class LeadExporter(ExporterPort):
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "Leads"
-        sheet.append(list(_HEADER))
-        for lead in leads:
-            sheet.append(_cell_row(lead))
-        _force_text_columns(sheet)
+        for column, title in enumerate(_HEADER, start=1):
+            sheet.cell(row=1, column=column, value=title)
+        # Cells are set by explicit row/column, never through sheet.max_row or
+        # sheet[n]: both scan every cell, which made the export quadratic.
+        for row, lead in enumerate(leads, start=2):
+            for column, value in enumerate(_cell_row(lead), start=1):
+                cell = sheet.cell(row=row, column=column, value=_xlsx_safe(value))
+                # openpyxl turns any string starting with "=" into a formula; a
+                # scraped value must stay inert text.
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+                if column in _TEXT_COLUMN_INDEXES:
+                    cell.number_format = "@"
 
         buffer = io.BytesIO()
         workbook.save(buffer)
@@ -75,25 +110,28 @@ class LeadExporter(ExporterPort):
 
 
 def _string_row(lead: Lead) -> list[str]:
-    """Every field as a string -- the CSV shape."""
+    """Every field as a string -- the CSV shape, free text formula-neutralised."""
     primary = lead.primary_email
     return [
-        lead.name,
-        lead.category or "",
+        _csv_safe(lead.name),
+        _csv_safe(lead.category or ""),
         lead.phone.e164 if lead.phone else "",
-        primary.value if primary else "",
-        ";".join(email.value for email in lead.emails),
-        lead.website.url if lead.website else "",
-        *(lead.socials.get(platform, "") for platform in SOCIAL_PLATFORMS),
-        lead.address or "",
-        lead.city or "",
-        lead.state or "",
-        lead.postal_code or "",
-        lead.country or "",
+        # Emails are neutralised too: a mailto-derived address only has to match a
+        # loose shape, so it can start with "=". The E.164 phone cannot ("+" and
+        # digits only) and is left as-is so it is not shown with a stray quote.
+        _csv_safe(primary.value) if primary else "",
+        _csv_safe(";".join(email.value for email in lead.emails)),
+        _csv_safe(lead.website.url) if lead.website else "",
+        *(_csv_safe(lead.socials.get(platform, "")) for platform in SOCIAL_PLATFORMS),
+        _csv_safe(lead.address or ""),
+        _csv_safe(lead.city or ""),
+        _csv_safe(lead.state or ""),
+        _csv_safe(lead.postal_code or ""),
+        _csv_safe(lead.country or ""),
         str(lead.rating) if lead.rating is not None else "",
         str(lead.reviews_count) if lead.reviews_count is not None else "",
         lead.source.value,
-        lead.source_ref or "",
+        _csv_safe(lead.source_ref or ""),
         lead.status.value,
     ]
 
@@ -120,11 +158,3 @@ def _cell_row(lead: Lead) -> list[object]:
         lead.source_ref or "",
         lead.status.value,
     ]
-
-
-def _force_text_columns(sheet: object) -> None:
-    """Mark the phone/pincode/source_ref data cells as text so Excel keeps them."""
-    for name in _TEXT_COLUMNS:
-        column = _HEADER.index(name) + 1
-        for row in range(2, sheet.max_row + 1):  # type: ignore[attr-defined]
-            sheet.cell(row=row, column=column).number_format = "@"  # type: ignore[attr-defined]

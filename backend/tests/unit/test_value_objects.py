@@ -34,6 +34,35 @@ class TestPhoneNumber:
         phone = PhoneNumber.parse("(0987) 654-3210", default_country_code="91")
         assert phone.e164 == "+919876543210"
 
+    @pytest.mark.parametrize(
+        ("raw", "country", "expected"),
+        [
+            ("1-800-555-0199", "1", "+18005550199"),  # NANP with its leading 1
+            ("1 (415) 555-2671", "1", "+14155552671"),
+            ("91 98765 43210", "91", "+919876543210"),  # India with its 91
+            ("0091 98765 43210", "91", "+919876543210"),  # (00 = international)
+            ("44 20 7183 8750", "44", "+442071838750"),  # UK with its 44
+            ("971 4 123 4567", "971", "+97141234567"),  # UAE landline with its 971
+        ],
+    )
+    def test_a_country_code_already_present_is_not_added_twice(
+        self, raw: str, country: str, expected: str
+    ) -> None:
+        assert PhoneNumber.parse(raw, default_country_code=country).e164 == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "country", "expected"),
+        [
+            ("9198765432", "91", "+919198765432"),  # a real 10-digit mobile starting 91
+            ("4155552671", "1", "+14155552671"),
+            ("2071838750", "44", "+442071838750"),
+        ],
+    )
+    def test_a_national_number_that_merely_starts_like_the_code_is_kept(
+        self, raw: str, country: str, expected: str
+    ) -> None:
+        assert PhoneNumber.parse(raw, default_country_code=country).e164 == expected
+
     def test_an_explicit_plus_prefix_keeps_its_country_code(self) -> None:
         # The default country code must not be applied to a number that already
         # declares one.
@@ -98,6 +127,15 @@ class TestWebsite:
 
     def test_domain_strips_www(self) -> None:
         assert Website("https://www.example.com").domain == "example.com"
+
+    @pytest.mark.parametrize(
+        "raw", ["shop.com:abc", "http://shop.com:99999", "https://[::1/", "shop.com:-1"]
+    )
+    def test_a_malformed_port_or_host_raises_the_domain_error(self, raw: str) -> None:
+        # Not a bare ValueError: callers catch InvalidWebsiteError only, and one bad
+        # listing must not fail the whole search.
+        with pytest.raises(InvalidWebsiteError):
+            Website(raw)
 
     def test_a_port_is_preserved(self) -> None:
         assert Website("http://localhost:8000").url == "http://localhost:8000"

@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 
 from playwright.async_api import (
     Browser,
@@ -69,6 +70,10 @@ class PlaywrightBrowser(BrowserPort):
         self._proxy = proxy
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
+        # Set when a launched browser was found dead, or a (re)launch failed; cleared
+        # only by a successful launch. `_discard` drops the browser object, so
+        # without this the health check would report a broken engine as idle.
+        self._failed = False
         # Serialises launch so two concurrent fetches cannot start two browsers.
         self._launch_lock = asyncio.Lock()
 
@@ -80,76 +85,68 @@ class PlaywrightBrowser(BrowserPort):
         scroll_selector: str | None = None,
         max_scrolls: int = 0,
     ) -> str:
-        browser = await self._ensure_browser()
-        context = await self._new_context(browser)
-        try:
-            page = await context.new_page()
-            page.set_default_timeout(self._config.navigation_timeout_ms)
-            page.set_default_navigation_timeout(self._config.navigation_timeout_ms)
-            await resource_blocking.install(
-                page,
-                enabled=self._config.block_resources,
-                blocked_types=self._config.blocked_resource_types,
-                blocked_keywords=self._config.blocked_url_keywords,
-            )
-            try:
-                await page.goto(url, wait_until="domcontentloaded")
-                if wait_for_selector is not None:
-                    await page.wait_for_selector(wait_for_selector)
-                if scroll_selector is not None and max_scrolls > 0:
-                    await self._scroll_feed(page, scroll_selector, max_scrolls)
-                return await page.content()
-            except PlaywrightTimeoutError as exc:
-                raise OperationTimeoutError(
-                    f"Timed out loading {url}.", details={"url": url}, cause=exc
-                ) from exc
-            except PlaywrightError as exc:
-                raise BrowserError(
-                    f"Failed to load {url}.", details={"url": url}, cause=exc
-                ) from exc
-        finally:
-            await context.close()
+        async with self._page(url, block=self._config.block_resources, action="load") as page:
+            await page.goto(url, wait_until="domcontentloaded")
+            if wait_for_selector is not None:
+                await page.wait_for_selector(wait_for_selector)
+            if scroll_selector is not None and max_scrolls > 0:
+                await self._scroll_feed(page, scroll_selector, max_scrolls)
+            return await page.content()
 
     async def paginate(self, url: str, plan: NavigationPlan) -> AsyncIterator[PageSnapshot]:
-        browser = await self._ensure_browser()
-        context = await self._new_context(browser)
+        # A provider may keep some assets (its layout depends on them); else the
+        # global config default applies.
+        block = (
+            self._config.block_resources if plan.block_resources is None else plan.block_resources
+        )
+        async with self._page(url, block=block, action="paginate") as page:
+            await page.goto(url, wait_until="domcontentloaded")
+            controller = _PlaywrightPageController(page, self._config)
+            limits = pagination.PaginationLimits(
+                max_steps=self._config.max_pagination_steps,
+                max_no_progress_steps=self._config.max_no_progress_steps,
+                max_time_s=self._config.max_pagination_time_s,
+            )
+            async for snapshot in pagination.paginate(controller, plan, limits=limits):
+                yield snapshot
+
+    @asynccontextmanager
+    async def _page(self, url: str, *, block: bool, action: str) -> AsyncGenerator[Page]:
+        """A configured page in a fresh context, with Playwright errors translated.
+
+        Context and page creation sit *inside* the translation, so a browser that
+        died between scrapes surfaces as a retryable `BrowserError` rather than a
+        raw Playwright exception the callers do not recognise. Closing the context
+        never raises: on a dead browser it would only mask the real error.
+        """
+        context: BrowserContext | None = None
         try:
+            browser = await self._ensure_browser()
+            context = await self._new_context(browser)
             page = await context.new_page()
             page.set_default_timeout(self._config.navigation_timeout_ms)
             page.set_default_navigation_timeout(self._config.navigation_timeout_ms)
-            # A provider may keep some assets (its layout depends on them); else
-            # the global config default applies.
-            block = (
-                self._config.block_resources
-                if plan.block_resources is None
-                else plan.block_resources
-            )
             await resource_blocking.install(
                 page,
                 enabled=block,
                 blocked_types=self._config.blocked_resource_types,
                 blocked_keywords=self._config.blocked_url_keywords,
             )
-            try:
-                await page.goto(url, wait_until="domcontentloaded")
-                controller = _PlaywrightPageController(page, self._config)
-                limits = pagination.PaginationLimits(
-                    max_steps=self._config.max_pagination_steps,
-                    max_no_progress_steps=self._config.max_no_progress_steps,
-                    max_time_s=self._config.max_pagination_time_s,
-                )
-                async for snapshot in pagination.paginate(controller, plan, limits=limits):
-                    yield snapshot
-            except PlaywrightTimeoutError as exc:
-                raise OperationTimeoutError(
-                    f"Timed out paginating {url}.", details={"url": url}, cause=exc
-                ) from exc
-            except PlaywrightError as exc:
-                raise BrowserError(
-                    f"Failed to paginate {url}.", details={"url": url}, cause=exc
-                ) from exc
+            yield page
+        except PlaywrightTimeoutError as exc:
+            raise OperationTimeoutError(
+                f"Timed out ({action}) {url}.", details={"url": url}, cause=exc
+            ) from exc
+        except PlaywrightError as exc:
+            raise BrowserError(
+                f"Failed to {action} {url}.", details={"url": url}, cause=exc
+            ) from exc
         finally:
-            await context.close()
+            if context is not None:
+                try:
+                    await context.close()
+                except PlaywrightError:
+                    logger.debug("Closing a browser context failed.", exc_info=True)
 
     async def _new_context(self, browser: Browser) -> BrowserContext:
         """Open a fresh, isolated context with the stealth layer applied.
@@ -181,6 +178,14 @@ class PlaywrightBrowser(BrowserPort):
             # while we waited.
             if self._browser is not None and self._browser.is_connected():
                 return self._browser
+            if self._browser is not None:
+                # It was launched and is now disconnected: Chromium crashed or was
+                # OOM-killed, and the Playwright driver may have died with it
+                # ("handler is closed"). Reusing that driver would fail every launch
+                # from here on, so tear both down and start clean.
+                logger.warning("The headless browser is gone; restarting it.")
+                self._failed = True
+                await self._discard()
             try:
                 if self._playwright is None:
                     self._playwright = await async_playwright().start()
@@ -193,11 +198,15 @@ class PlaywrightBrowser(BrowserPort):
                     proxy=self._launch_proxy(),
                 )
             except PlaywrightError as exc:
+                # Never keep a half-dead driver: the next fetch retries from scratch.
+                self._failed = True
+                await self._discard()
                 raise BrowserError(
                     "The browser failed to launch. If Chromium is not installed, "
                     "run 'playwright install chromium'.",
                     cause=exc,
                 ) from exc
+            self._failed = False
             logger.info(
                 "Headless browser launched.",
                 extra={
@@ -208,6 +217,18 @@ class PlaywrightBrowser(BrowserPort):
                 },
             )
             return self._browser
+
+    async def _discard(self) -> None:
+        """Drop the browser and driver without raising, so the next launch is fresh."""
+        browser, driver = self._browser, self._playwright
+        self._browser = None
+        self._playwright = None
+        if browser is not None:
+            with suppress(Exception):
+                await browser.close()
+        if driver is not None:
+            with suppress(Exception):
+                await driver.stop()
 
     def _launch_proxy(self) -> ProxySettings | None:
         """The proxy in Playwright's shape, or None to launch without one.
@@ -248,7 +269,9 @@ class PlaywrightBrowser(BrowserPort):
         its own IP by accident.
         """
         if self._browser is None:
-            state = "idle"
+            # Nothing held: idle (lazy, starts on demand) -- unless the last browser
+            # died or the last launch failed, which is not healthy.
+            state = "crashed" if self._failed else "idle"
         elif self._browser.is_connected():
             state = "running"
         else:

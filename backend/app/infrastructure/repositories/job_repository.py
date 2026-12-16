@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.logging_config import get_logger
 from app.domain.entities import SearchJob
+from app.domain.enums import JobStatus
 from app.domain.ports.repository import JobRepositoryPort
 from app.infrastructure.db.mappers import (
     job_mutable_values,
@@ -59,12 +60,33 @@ class SqlJobRepository(JobRepositoryPort):
             extra={"job_id": job.job_id, "status": job.status.value},
         )
 
+    async def update_progress(self, job: SearchJob) -> bool:
+        stmt = (
+            update(SearchJobORM)
+            .where(
+                SearchJobORM.job_id == job.job_id,
+                SearchJobORM.status == JobStatus.RUNNING.value,
+            )
+            .values(leads_found=job.leads_found, message=job.message)
+        )
+        async with self._session_factory() as session, session.begin():
+            result = await session.execute(stmt)
+            return cast("CursorResult[Any]", result).rowcount > 0
+
     async def get(self, job_id: str) -> SearchJob | None:
         async with self._session_factory() as session:
             row = (
                 await session.execute(select(SearchJobORM).where(SearchJobORM.job_id == job_id))
             ).scalar_one_or_none()
             return row_to_job(row) if row is not None else None
+
+    async def list_unfinished(self) -> Sequence[SearchJob]:
+        stmt = select(SearchJobORM).where(
+            SearchJobORM.status.in_((JobStatus.PENDING.value, JobStatus.RUNNING.value))
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [row_to_job(row) for row in rows]
 
     async def list_recent(self, *, limit: int, owner_id: str | None = None) -> Sequence[SearchJob]:
         stmt = select(SearchJobORM).order_by(SearchJobORM.created_at.desc())

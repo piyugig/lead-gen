@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 
 from app.core.logging_config import get_logger
 from app.domain.ports.http_client import HttpClientPort
-from app.modules.scraping.providers.openstreetmap._transport import fetch_json
+from app.modules.scraping.providers.openstreetmap._transport import NOMINATIM_THROTTLE, fetch_json
 
 logger = get_logger(__name__)
 
@@ -41,12 +41,19 @@ class GeoArea:
     display_name: str
 
 
+# The most geocodes kept in memory per geocoder.
+_CACHE_MAX = 1024
+
+
 class NominatimGeocoder:
     """Resolves a location string to a `GeoArea` via Nominatim."""
 
     def __init__(self, http_client: HttpClientPort, *, base_url: str) -> None:
         self._http_client = http_client
         self._base_url = base_url.rstrip("/")
+        # An expanding sweep geocodes the same localities again and again; each
+        # answer is stable, so cache it rather than spend Nominatim's 1 req/s.
+        self._cache: dict[str, GeoArea | None] = {}
 
     async def geocode(self, location: str) -> GeoArea | None:
         """Return the best `GeoArea` for `location`, or `None` if it cannot be placed.
@@ -60,9 +67,20 @@ class NominatimGeocoder:
         if not term:
             return None
 
+        key = term.casefold()
+        if key in self._cache:
+            return self._cache[key]
+        area = await self._lookup(term)
+        if len(self._cache) >= _CACHE_MAX:
+            self._cache.pop(next(iter(self._cache)))  # drop the oldest entry
+        self._cache[key] = area
+        return area
+
+    async def _lookup(self, term: str) -> GeoArea | None:
         query = urlencode({"q": term, "format": "jsonv2", "limit": "1", "addressdetails": "0"})
         url = f"{self._base_url}/search?{query}"
-        payload = await fetch_json(self._http_client, url, service="nominatim")
+        async with NOMINATIM_THROTTLE.slot():
+            payload = await fetch_json(self._http_client, url, service="nominatim")
 
         if not isinstance(payload, list) or not payload:
             logger.info("Nominatim found no match.", extra={"location": term})

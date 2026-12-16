@@ -70,6 +70,7 @@ class ErrorCode(StrEnum):
     JOB_NOT_FOUND = "JOB_NOT_FOUND"
     JOB_ALREADY_FINISHED = "JOB_ALREADY_FINISHED"
     JOB_CANCELLED = "JOB_CANCELLED"
+    JOB_INTERRUPTED = "JOB_INTERRUPTED"
 
     # --- Export ------------------------------------------------------------
     EXPORT_ERROR = "EXPORT_ERROR"

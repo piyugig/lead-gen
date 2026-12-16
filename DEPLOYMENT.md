@@ -167,6 +167,14 @@ them freely, and do not raise them without a reason.
 buckets. A second backend instance would not see them, so running more than one
 replica needs shared state (Redis) in both places first.
 
+**Deploy with a `Recreate` strategy, never a rolling update.** At startup the
+service closes every job still marked `PENDING`/`RUNNING`, because its job queue
+lives in memory and a restart orphans them. If the new pod starts while the old
+one is still running (a rolling update with `maxSurge`), it closes jobs that are
+in fact still running. Progress writes are conditional, so the old pod can no
+longer reopen such a job, but the user still sees it end `FAILED` or `PARTIAL`
+early. On Kubernetes, set `spec.strategy.type: Recreate` with `replicas: 1`.
+
 #### Verifying it took effect
 
 Three checks, in increasing strength. The first two can be done from the server
@@ -197,6 +205,34 @@ mode exists for, and it can only be shown with two machines on two connections:
 
 If a user reports rate limiting, it will be their own account and their own
 address — by design, and disclosed to them before their first search.
+
+### 4.4 Google Places API provider (fast, browser-free Google data)
+
+`google_places` gets Google's business data from the official Places API (New)
+rather than a rendered Maps page. It needs no Chromium, takes about a second per
+area and is never shown a CAPTCHA. It is off until you set a key.
+
+1. In Google Cloud, create a project, turn billing on and enable **Places API (New)**.
+2. Create an API key and restrict it to *Places API (New)* (and to your server IP).
+3. Set it in the backend's environment, never in a committed file:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LG_GOOGLE_PLACES__ENABLED` | `false` | Registers the `google_places` provider. Startup fails if this is on and the key is empty. |
+| `LG_GOOGLE_PLACES__API_KEY` | empty | The API key. |
+| `LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY` | `33` | Cap on API requests per UTC day across all jobs (0 = no cap). Counted in memory, so a restart resets it. |
+| `LG_GOOGLE_PLACES__MAX_PAGES` | `3` | Pages per query, 20 places each. Google stops at 60 places. |
+
+**Cost.** Each request asks for phone and website, so Google bills it at the
+*Text Search Enterprise* SKU, which includes 1,000 free requests a month. One area
+costs 1–3 requests. The default daily cap of 33 keeps a month inside the free tier.
+An expanding search over many areas spends the cap quickly; raise it once you have
+checked the current price on Google's pricing page. When the cap or a key problem
+stops the provider, an expanding search keeps going with its other providers and
+the job ends `PARTIAL` with the reason.
+
+Verify: `GET /api/v1/providers` lists `google_places`. Then search with
+`"providers":["google_places"]`.
 
 ## 5. Data & persistence
 

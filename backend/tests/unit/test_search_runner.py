@@ -62,6 +62,16 @@ class _FakeJobRepo(JobRepositoryPort):
     async def list_recent(self, *, limit: int, owner_id: str | None = None) -> Sequence[SearchJob]:
         return sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)[:limit]
 
+    async def list_unfinished(self) -> Sequence[SearchJob]:
+        return [j for j in self.jobs.values() if not j.is_terminal]
+
+    async def update_progress(self, job: SearchJob) -> bool:
+        stored = self.jobs.get(job.job_id)
+        if stored is None or stored.status is not JobStatus.RUNNING:
+            return False
+        self.jobs[job.job_id] = job
+        return True
+
 
 class _FakeLeadRepo(LeadRepositoryPort):
     def __init__(self) -> None:
@@ -265,18 +275,20 @@ class _PerAreaScraper(ScraperPort):
         by_location: Mapping[str, Sequence[RawBusiness]],
         *,
         errors: Mapping[str, Exception] | None = None,
+        source: SourceType = SourceType.GOOGLE_MAPS,
     ) -> None:
         self._by_location = {key: list(value) for key, value in by_location.items()}
         self._errors = dict(errors or {})
+        self._source = source
         self.calls: list[str] = []  # the order locations were scraped, for city-first checks
 
     @property
     def source(self) -> SourceType:
-        return SourceType.GOOGLE_MAPS
+        return self._source
 
     @property
     def requires_browser(self) -> bool:
-        return True
+        return self._source is SourceType.GOOGLE_MAPS
 
     async def scrape(self, query: SearchQuery, *, job_id: str) -> AsyncIterator[RawBusiness]:
         self.calls.append(query.location)
@@ -993,6 +1005,100 @@ class TestExpandingCoverage:
         assert final.leads_found == 1
         assert scraper.calls == ["Jaipur"]  # the nearby area was never reached
 
+    async def test_a_block_stops_the_sweep_instead_of_trying_every_area(self) -> None:
+        # A CAPTCHA is per-IP, not per-area: re-hitting it for each remaining
+        # locality only deepens the block, so the sweep must end there.
+        location_repo = _FakeLocationRepo(
+            origin=_origin(),
+            nearby=[_locality("Area A"), _locality("Area B"), _locality("Area C")],
+        )
+        scraper = _PerAreaScraper(
+            {"Jaipur": [_business("o1")], "Area A, Jaipur": [_business("a1")]},
+            errors={"Area A, Jaipur": CaptchaDetectedError()},
+        )
+        runner, job_repo, _, _ = _make(scraper, location_repo=location_repo)
+        runner.start()
+        try:
+            job = await runner.submit(_query(expand=True))
+            final = await _drain(job_repo, job.job_id)
+        finally:
+            await runner.stop()
+
+        assert final.status is JobStatus.PARTIAL
+        assert final.leads_found == 2  # o1 + a1, kept
+        assert final.message is not None and "blocked" in final.message
+        assert scraper.calls == ["Jaipur", "Area A, Jaipur"]  # B and C never hit
+
+    async def test_a_block_benches_only_that_provider(self) -> None:
+        # Google walls in Area A; OpenStreetMap is unaffected and keeps covering
+        # every remaining area, while Google is never asked again.
+        location_repo = _FakeLocationRepo(
+            origin=_origin(),
+            nearby=[_locality("Area A"), _locality("Area B"), _locality("Area C")],
+        )
+        google = _PerAreaScraper(
+            {"Jaipur": [_business("g-o")]},
+            errors={"Area A, Jaipur": CaptchaDetectedError()},
+        )
+        osm = _PerAreaScraper(
+            {
+                "Jaipur": [_business("m-o")],
+                "Area A, Jaipur": [_business("m-a")],
+                "Area B, Jaipur": [_business("m-b")],
+                "Area C, Jaipur": [_business("m-c")],
+            },
+            source=SourceType.OPEN_STREET_MAP,
+        )
+        runner, job_repo, _, _ = _make(google, osm, location_repo=location_repo)
+        runner.start()
+        try:
+            job = await runner.submit(
+                _query(
+                    expand=True,
+                    providers=(SourceType.GOOGLE_MAPS, SourceType.OPEN_STREET_MAP),
+                )
+            )
+            final = await _drain(job_repo, job.job_id)
+        finally:
+            await runner.stop()
+
+        assert google.calls == ["Jaipur", "Area A, Jaipur"]  # benched after the wall
+        assert osm.calls == ["Jaipur", "Area A, Jaipur", "Area B, Jaipur", "Area C, Jaipur"]
+        assert final.leads_found == 5
+        assert final.status is JobStatus.PARTIAL  # coverage was incomplete
+        assert final.message is not None and "google_maps" in final.message
+
+    async def test_an_area_stops_mid_stream_once_the_target_is_met(self) -> None:
+        # Target 3: the origin gives 1; Area A's stream is cut after its 2nd new
+        # lead rather than drained to the end.
+        location_repo = _FakeLocationRepo(origin=_origin(), nearby=[_locality("Area A")])
+        scraper = _PerAreaScraper(
+            {
+                "Jaipur": [_business("o1")],
+                "Area A, Jaipur": [_business(f"a{i}") for i in range(1, 6)],
+            }
+        )
+        asked: list[int] = []
+        original = scraper.scrape
+
+        async def recording(query: SearchQuery, *, job_id: str) -> AsyncIterator[RawBusiness]:
+            asked.append(query.max_results)
+            async for business in original(query, job_id=job_id):
+                yield business
+
+        scraper.scrape = recording  # type: ignore[method-assign]
+        runner, job_repo, _, _ = _make(scraper, location_repo=location_repo)
+        runner.start()
+        try:
+            job = await runner.submit(_query(expand=True, max_results=3))
+            final = await _drain(job_repo, job.job_id)
+        finally:
+            await runner.stop()
+
+        assert final.status is JobStatus.COMPLETED
+        assert final.leads_found == 3  # not 6: the area did not overshoot the target
+        assert asked == [3, 3]  # full count per area (overlap); the stream is cut instead
+
     async def test_a_job_cancelled_before_it_runs_does_not_expand(self) -> None:
         location_repo = _FakeLocationRepo(origin=_origin(), nearby=[_locality("Area A")])
         scraper = _PerAreaScraper(
@@ -1177,3 +1283,41 @@ class TestClientExecutedScrape:
             await _drain(job_repo, waiting.job_id)
         finally:
             await runner.stop()
+
+
+class TestRestartRecovery:
+    async def test_jobs_left_unfinished_by_a_previous_process_are_closed(self) -> None:
+        scraper = _PerAreaScraper({})
+        runner, job_repo, _, _ = _make(scraper)
+        pending = await runner.submit(_query())
+        running = await runner.submit(_query())
+        with_leads = await runner.submit(_query())
+        now = datetime.now(UTC)
+        job_repo.jobs[running.job_id] = running.start(now)
+        job_repo.jobs[with_leads.job_id] = with_leads.start(now).report_progress(4)
+
+        closed = await runner.recover_interrupted()
+
+        assert closed == 3
+        assert job_repo.jobs[pending.job_id].status is JobStatus.FAILED
+        assert job_repo.jobs[pending.job_id].error_code == "JOB_INTERRUPTED"
+        assert job_repo.jobs[running.job_id].status is JobStatus.FAILED
+        kept = job_repo.jobs[with_leads.job_id]
+        assert kept.status is JobStatus.PARTIAL  # its 4 stored leads are real
+        assert kept.leads_found == 4
+        assert await runner.recover_interrupted() == 0  # idempotent
+
+    async def test_a_late_progress_tick_cannot_reopen_a_closed_job(self) -> None:
+        # Rolling deploy: the new process closed the job, then the old process's
+        # progress ticker fires. The conditional write must leave it closed.
+        scraper = _PerAreaScraper({})
+        runner, job_repo, _, _ = _make(scraper)
+        job = await runner.submit(_query())
+        running = job.start(datetime.now(UTC))
+        job_repo.jobs[job.job_id] = running
+        await runner.recover_interrupted()
+
+        wrote = await job_repo.update_progress(running.report_progress(7))
+
+        assert wrote is False
+        assert job_repo.jobs[job.job_id].status is JobStatus.FAILED

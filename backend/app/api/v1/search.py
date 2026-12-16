@@ -10,6 +10,8 @@ the shared exception handler maps to the right status and envelope.
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Response, status
 
 from app.api.deps import (
@@ -185,7 +187,9 @@ async def export_results(
     """Stream the job's leads as an .xlsx download (phone/pincode kept as text)."""
     await _require_owned_job(jobs, job_id, principal)
     leads = await job_leads.list_for_job(job_id)
-    workbook = exporter.to_xlsx(leads)
+    # openpyxl is synchronous and CPU-bound; building a large workbook on the event
+    # loop would stall health probes and every other request until it finished.
+    workbook = await asyncio.to_thread(exporter.to_xlsx, leads)
     return Response(
         content=workbook,
         media_type=_XLSX_MEDIA_TYPE,

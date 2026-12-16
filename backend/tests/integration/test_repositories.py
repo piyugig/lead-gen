@@ -154,6 +154,51 @@ class TestLeadEmails:
 
         assert stored.emails == (EmailAddress("new@acme.example"),)
 
+    async def test_a_failed_re_enrichment_keeps_the_emails_already_found(
+        self, lead_repo: SqlLeadRepository, database: Database
+    ) -> None:
+        # Run 1 enriched the lead; run 2 found it again while the site was down.
+        first = make_lead("ref-1").enriched_with(
+            (EmailAddress("info@acme.example"),), socials={"facebook": "https://fb.com/acme"}
+        )
+        await lead_repo.upsert(first)
+        stored = await lead_repo.upsert(
+            make_lead("ref-1", name="Acme Dental Care").enrichment_failed()
+        )
+
+        assert stored.name == "Acme Dental Care"  # business details still refresh
+        assert stored.emails == (EmailAddress("info@acme.example"),)
+        assert stored.socials == {"facebook": "https://fb.com/acme"}
+        assert stored.status is LeadStatus.ENRICHED  # not demoted
+        async with database.session() as session:
+            flat = (
+                await session.execute(select(LeadORM.email).where(LeadORM.id == stored.lead_id))
+            ).scalar_one()
+        assert flat == "info@acme.example"
+
+    async def test_an_unenriched_re_scrape_keeps_the_emails_already_found(
+        self, lead_repo: SqlLeadRepository
+    ) -> None:
+        await lead_repo.upsert(
+            make_lead("ref-1").enriched_with((EmailAddress("info@acme.example"),), socials={})
+        )
+        stored = await lead_repo.upsert(make_lead("ref-1"))  # NEW: enrichment off
+
+        assert stored.emails == (EmailAddress("info@acme.example"),)
+        assert stored.status is LeadStatus.ENRICHED
+
+    async def test_a_later_failure_does_not_mask_a_first_success_either_way(
+        self, lead_repo: SqlLeadRepository
+    ) -> None:
+        # Failed first, enriched later: the new data and status win.
+        await lead_repo.upsert(make_lead("ref-1").enrichment_failed())
+        stored = await lead_repo.upsert(
+            make_lead("ref-1").enriched_with((EmailAddress("new@acme.example"),), socials={})
+        )
+
+        assert stored.emails == (EmailAddress("new@acme.example"),)
+        assert stored.status is LeadStatus.ENRICHED
+
     async def test_a_lead_can_have_no_emails(self, lead_repo: SqlLeadRepository) -> None:
         stored = await lead_repo.upsert(make_lead("ref-1"))
 
@@ -244,3 +289,22 @@ class TestJobRepository:
 
         recent = await job_repo.list_recent(limit=10)
         assert [job.job_id for job in recent] == ["job-2", "job-1"]
+
+
+class TestJobProgressWrite:
+    async def test_progress_is_written_only_while_running(self, job_repo: SqlJobRepository) -> None:
+        await job_repo.create(make_job())
+        running = make_job().start(_NOW)
+        await job_repo.update(running)
+
+        assert await job_repo.update_progress(running.report_progress(3)) is True
+        closed = running.report_progress(3).fail(
+            _NOW, error_code="JOB_INTERRUPTED", error_message="x"
+        )
+        await job_repo.update(closed)
+        assert await job_repo.update_progress(running.report_progress(9)) is False
+
+        fetched = await job_repo.get("job-1")
+        assert fetched is not None
+        assert fetched.status is JobStatus.FAILED  # the late tick did not reopen it
+        assert fetched.leads_found == 3

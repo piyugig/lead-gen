@@ -73,3 +73,15 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     """
     async with lifespan_client(app) as async_client:
         yield async_client
+
+
+@pytest.fixture(autouse=True)
+def _no_osm_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disable the process-wide OSM request spacing so tests do not sleep 1s per call.
+
+    `test_osm_throttle.py` exercises the spacing itself on a private instance.
+    """
+    from app.modules.scraping.providers.openstreetmap import _transport
+
+    monkeypatch.setattr(_transport.NOMINATIM_THROTTLE, "_min_interval_s", 0.0)
+    monkeypatch.setattr(_transport.OVERPASS_THROTTLE, "_min_interval_s", 0.0)

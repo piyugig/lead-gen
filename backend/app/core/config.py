@@ -258,6 +258,8 @@ class ScrapingSection(Section):
     # search to bound time and request volume against Google.
     detail_fetch_enabled: bool
     detail_fetch_max: int = Field(ge=0)
+    # Wall-clock seconds one scrape may spend on detail pages before it stops.
+    detail_fetch_budget_s: float = Field(default=90.0, gt=0)
 
     # --- Anti-detection (stealth) ------------------------------------------
     # Master switch for the stealth layer; when off, no launch flags, timezone
@@ -355,6 +357,11 @@ class EnrichmentSection(Section):
     enabled: bool
     # Per-request timeout when fetching a business website, in milliseconds.
     request_timeout_ms: int = Field(gt=0)
+    # The most bytes of one response body to download; the rest is never fetched.
+    max_response_bytes: int = Field(default=2_097_152, gt=0)
+    # Refuse to fetch loopback/private/link-local/internal hosts (SSRF guard). Only
+    # a test that serves a site from 127.0.0.1 turns this off.
+    block_private_networks: bool = True
     # A coherent crawler identity, its own knob (separate from the stealth scraper
     # UA), sent on every enrichment request.
     user_agent: str = Field(min_length=1)
@@ -472,6 +479,53 @@ class OpenStreetMapSection(Section):
     retry_max_delay_s: float = Field(ge=0)
     retry_multiplier: float = Field(ge=1.0)
     retry_jitter: float = Field(ge=0.0, le=1.0)
+
+
+class GooglePlacesSection(Section):
+    """The Google Places API (New) provider: Google's data, without a browser.
+
+    One Text Search request returns up to 20 places with phone and website, and
+    pagination reaches at most 60 per query. Every request asking for phone or
+    website is billed at the Text Search *Enterprise* SKU, so the request volume is
+    capped here (`max_pages`, `max_requests_per_day`) -- an expanding sweep over
+    hundreds of areas would otherwise run up a bill unnoticed.
+    """
+
+    # Master switch: off => not built or registered. Off by default: it needs a key.
+    enabled: bool = False
+    # The API key (Google Cloud -> Places API (New) enabled). A secret: set it from
+    # the environment (LG_GOOGLE_PLACES__API_KEY), never in a committed file.
+    api_key: str = ""
+    # The Text Search (New) endpoint.
+    endpoint: str = Field(
+        default="https://places.googleapis.com/v1/places:searchText", min_length=1
+    )
+    # Per-request timeout, in milliseconds.
+    request_timeout_ms: int = Field(default=15000, gt=0)
+    # Pages fetched per query (20 places each; Google stops at 3 pages / 60 places).
+    max_pages: int = Field(default=3, ge=1, le=3)
+    # Language of names/addresses in the response.
+    language_code: str = Field(default="en", min_length=2)
+    # Process-wide cap on API requests per UTC day; 0 = no cap. Counted in memory,
+    # so it restarts with the process -- a cost brake, not an accounting system.
+    # 33/day stays inside the Enterprise SKU's free 1,000 per month.
+    max_requests_per_day: int = Field(default=33, ge=0)
+    # Retry/backoff for the idempotent search calls (429 and 5xx only).
+    retry_max_attempts: int = Field(default=3, ge=1)
+    retry_base_delay_s: float = Field(default=1.0, ge=0)
+    retry_max_delay_s: float = Field(default=8.0, ge=0)
+    retry_multiplier: float = Field(default=2.0, ge=1.0)
+    retry_jitter: float = Field(default=0.2, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _require_a_key_when_enabled(self) -> GooglePlacesSection:
+        """Enabled without a key would fail every search with a 403; fail at startup."""
+        if self.enabled and not self.api_key.strip():
+            raise ValueError(
+                "google_places.enabled is true but google_places.api_key is empty. Set "
+                "LG_GOOGLE_PLACES__API_KEY or turn the provider off."
+            )
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +813,7 @@ class Settings(BaseSettings):
     enrichment: EnrichmentSection
     jobs: JobsSection
     openstreetmap: OpenStreetMapSection
+    google_places: GooglePlacesSection = Field(default_factory=GooglePlacesSection)
     auth: AuthSection
     rate_limit: RateLimitSection
     proxy: ProxySection

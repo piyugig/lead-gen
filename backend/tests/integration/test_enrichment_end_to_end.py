@@ -78,6 +78,15 @@ class TestEnrichmentEndToEnd:
     async def test_it_enriches_a_lead_from_a_live_local_site(
         self, settings: Settings, website: str
     ) -> None:
+        # The site is served from 127.0.0.1, which the SSRF guard (rightly)
+        # refuses in production; this test opts out to exercise real httpx.
+        settings = settings.model_copy(
+            update={
+                "enrichment": settings.enrichment.model_copy(
+                    update={"block_private_networks": False}
+                )
+            }
+        )
         container = build_container(settings)
         try:
             result = await container.enricher.enrich(_lead(website))

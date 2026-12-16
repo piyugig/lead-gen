@@ -40,7 +40,9 @@ class HealthService:
                 not wall-clock, so uptime stays correct across a clock change.
             check_timeout_seconds: Budget for the whole set of checks. A health
                 endpoint that hangs is worse than one that reports a failure --
-                the extension's polling would stall on it.
+                the extension's polling would stall on it. Container liveness
+                uses /health/live, so this budget only shapes readiness and the
+                extension's view; a briefly busy SQLite must not read as "down".
         """
         self._settings = settings
         self._checks = tuple(checks)

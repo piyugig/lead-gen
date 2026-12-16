@@ -96,8 +96,9 @@ class WebsiteEnricher(EnricherPort):
         socials: dict[str, str] = {}
         homepage = await self._fetch_homepage(robots, homepage_url)
         if homepage is not None and homepage.is_html:
-            candidates.extend(extract_emails(homepage.text))
-            socials.update(extract_socials(homepage.text))
+            page_emails, page_socials = await _harvest(homepage.text)
+            candidates.extend(page_emails)
+            socials.update(page_socials)
             sub_emails, sub_socials = await self._collect_from_contact_pages(robots, homepage)
             candidates.extend(sub_emails)
             for platform, url in sub_socials.items():
@@ -129,7 +130,8 @@ class WebsiteEnricher(EnricherPort):
     async def _collect_from_contact_pages(
         self, robots: RobotsGate, homepage: HttpResponse
     ) -> tuple[list[str], dict[str, str]]:
-        links = find_contact_links(
+        links = await asyncio.to_thread(
+            find_contact_links,
             homepage.text,
             base_url=homepage.url,
             keywords=self._config.contact_link_keywords,
@@ -157,4 +159,17 @@ class WebsiteEnricher(EnricherPort):
             return [], {}
         if not response.is_html:
             return [], {}
-        return extract_emails(response.text), extract_socials(response.text)
+        return await _harvest(response.text)
+
+
+async def _harvest(html: str) -> tuple[list[str], dict[str, str]]:
+    """Extract emails and socials from one page in a worker thread.
+
+    Regex/HTML scanning of a large page is CPU-bound and would otherwise block the
+    event loop for seconds -- long enough for health probes and API polls to time out.
+    """
+
+    def work() -> tuple[list[str], dict[str, str]]:
+        return list(extract_emails(html)), dict(extract_socials(html))
+
+    return await asyncio.to_thread(work)

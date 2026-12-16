@@ -6,10 +6,13 @@ So the write is an ``INSERT ... ON CONFLICT(fingerprint) DO UPDATE``: a brand-ne
 business is inserted; a business already seen has its details refreshed in
 place. `created_at` survives the update; only `updated_at` moves.
 
-The `lead_emails` children cannot ride the same conflict clause, so they are
-replaced explicitly: delete the lead's existing emails, insert the current set.
-That keeps the ordered one-to-many table and the flat `leads.email` mirror in
-lock-step with the entity.
+Enrichment results are **never downgraded** by a later run. A business found
+again while its website is down (ENRICHMENT_FAILED), or by a run with enrichment
+off (NEW), or whose site no longer shows an address, must not wipe the emails and
+socials an earlier run collected. So `email`, `socials` and `status` only take the
+new value when it carries something; the `lead_emails` children are replaced only
+when the new lead has emails, keeping the ordered table and the flat
+`leads.email` mirror in lock-step.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import ColumnElement, delete, func, select
+from sqlalchemy import ColumnElement, delete, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -44,9 +47,7 @@ _UPDATABLE_COLUMNS: tuple[str, ...] = (
     "name",
     "category",
     "phone",
-    "email",
     "website",
-    "socials",
     "address",
     "city",
     "state",
@@ -56,9 +57,29 @@ _UPDATABLE_COLUMNS: tuple[str, ...] = (
     "longitude",
     "rating",
     "reviews_count",
-    "status",
     "updated_at",
 )
+
+# Enrichment columns, merged rather than overwritten on conflict (see the module
+# docstring): new data wins only when it is present, so a failed or skipped
+# re-enrichment keeps what an earlier run found.
+_ENRICHED = LeadStatus.ENRICHED.value
+_MERGED_COLUMNS: dict[str, ColumnElement[object]] = {
+    "email": literal_column(
+        "CASE WHEN excluded.email IS NOT NULL AND excluded.email != '' "
+        "THEN excluded.email ELSE leads.email END"
+    ),
+    "socials": literal_column(
+        "CASE WHEN excluded.socials IS NOT NULL "
+        "AND excluded.socials NOT IN ('{}', 'null', '') "
+        "THEN excluded.socials ELSE leads.socials END"
+    ),
+    # ENRICHED is sticky: a later NEW/ENRICHMENT_FAILED never demotes it.
+    "status": literal_column(
+        f"CASE WHEN leads.status = '{_ENRICHED}' AND excluded.status != '{_ENRICHED}' "
+        "THEN leads.status ELSE excluded.status END"
+    ),
+}
 
 
 class SqlLeadRepository(LeadRepositoryPort):
@@ -74,16 +95,22 @@ class SqlLeadRepository(LeadRepositoryPort):
         insert_stmt = sqlite_insert(LeadORM).values(**values)
         upsert_stmt = insert_stmt.on_conflict_do_update(
             index_elements=[LeadORM.fingerprint],
-            set_={column: insert_stmt.excluded[column] for column in _UPDATABLE_COLUMNS},
+            set_={
+                **{column: insert_stmt.excluded[column] for column in _UPDATABLE_COLUMNS},
+                **_MERGED_COLUMNS,
+            },
         ).returning(LeadORM.id)
 
         async with self._session_factory() as session:
             async with session.begin():
                 lead_id = (await session.execute(upsert_stmt)).scalar_one()
-                # Replace the child emails wholesale: the current set is the truth.
-                await session.execute(delete(LeadEmailORM).where(LeadEmailORM.lead_id == lead_id))
+                # A fresh set of emails replaces the old one wholesale; an empty set
+                # (site down, enrichment off, nothing found this time) keeps it.
                 children = lead_email_rows(lead_id, lead)
                 if children:
+                    await session.execute(
+                        delete(LeadEmailORM).where(LeadEmailORM.lead_id == lead_id)
+                    )
                     session.add_all(children)
 
             stored = await self._get_by_id(session, lead_id)

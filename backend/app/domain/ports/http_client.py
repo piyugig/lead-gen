@@ -70,6 +70,19 @@ class HttpClientPort(ABC):
                 retryable, so the enricher's retry policy can ride out a blip.
         """
 
+    async def post_json(
+        self, url: str, body: object, *, headers: dict[str, str] | None = None
+    ) -> HttpResponse:
+        """POST `body` as JSON and return the response, with `get`'s contract.
+
+        For JSON APIs that only take POST (Google Places). Not abstract, so the many
+        GET-only fakes need not implement it.
+
+        Raises:
+            WebsiteUnreachableError: the request could not be completed.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     async def aclose(self) -> None:
         """Release the underlying connection pool. Registered as a shutdown hook."""

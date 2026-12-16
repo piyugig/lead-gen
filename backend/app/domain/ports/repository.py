@@ -100,6 +100,17 @@ class JobRepositoryPort(ABC):
         adapter's job is only to make the new state durable.
         """
 
+    async def update_progress(self, job: SearchJob) -> bool:
+        """Write a running job's progress, but only while it is still `RUNNING`.
+
+        Returns False when the stored job has already left `RUNNING` (another
+        process closed it, e.g. restart recovery during a rolling deploy), so a
+        late progress tick can never flip a finished job back to running.
+        Adapters that can make the write conditional should override this.
+        """
+        await self.update(job)
+        return True
+
     @abstractmethod
     async def get(self, job_id: str) -> SearchJob | None:
         """Return the job with this id, or `None` -- the `/search/{id}` read."""
@@ -110,6 +121,14 @@ class JobRepositoryPort(ABC):
 
         `owner_id` scopes the list to one user's jobs (Milestone 6 multi-tenancy);
         ``None`` returns every job (unscoped).
+        """
+
+    @abstractmethod
+    async def list_unfinished(self) -> Sequence[SearchJob]:
+        """Return every job still `PENDING` or `RUNNING`.
+
+        Read once at startup: the run queue lives in memory, so after a restart
+        these jobs have no task behind them and must be closed out.
         """
 
 

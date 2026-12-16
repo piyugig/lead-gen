@@ -109,6 +109,9 @@ scraping:
   # and request volume). Set enabled=false to scrape from the list feed only.
   detail_fetch_enabled: true
   detail_fetch_max: 60
+  # Wall-clock cap (seconds) on detail fetching per scrape: past it, remaining
+  # phone-less results keep their list-card data. Bounds how long one area takes.
+  detail_fetch_budget_s: 90
 
   # --- Anti-detection (stealth) ---
   # Master switch. When on, the curated launch flags below, a coherent timezone,
@@ -179,6 +182,9 @@ enrichment:
   enabled: true
   # Per-request timeout when fetching a business website, in milliseconds.
   request_timeout_ms: 10000
+  # The most bytes downloaded per page (2 MiB). A business "website" that is really
+  # a video or a huge dump is cut off here instead of exhausting container memory.
+  max_response_bytes: 2097152
   # A coherent desktop User-Agent, its own knob (separate from the stealth
   # scraper's) so business sites serve the plain crawler ordinary content.
   user_agent: >-
@@ -285,6 +291,31 @@ openstreetmap:
   # Upper bound on elements Overpass returns for one query.
   max_elements: 500
   # Retry/backoff for the idempotent geocode + Overpass calls.
+  retry_max_attempts: 3
+  retry_base_delay_s: 1.0
+  retry_max_delay_s: 8.0
+  retry_multiplier: 2.0
+  retry_jitter: 0.2
+
+# =============================================================================
+# Google Places API (New) provider: Google's business data over the official API,
+# with no browser. Needs an API key from a Google Cloud project with "Places API
+# (New)" enabled and billing on. Requests that ask for phone/website are billed at
+# the Text Search Enterprise SKU (1,000 free per month), so volume is capped below.
+# =============================================================================
+google_places:
+  # Off until a key is set. Production: LG_GOOGLE_PLACES__ENABLED=true
+  enabled: false
+  # Secret -- set from the environment only: LG_GOOGLE_PLACES__API_KEY
+  api_key: ""
+  endpoint: "https://places.googleapis.com/v1/places:searchText"
+  request_timeout_ms: 15000
+  # Pages per query, 20 places each. Google stops at 3 pages (60 places).
+  max_pages: 3
+  language_code: "en"
+  # Cap on API requests per UTC day across all jobs (0 = no cap). 33/day keeps a
+  # month inside the free 1,000. Raise it once billing is accepted.
+  max_requests_per_day: 33
   retry_max_attempts: 3
   retry_base_delay_s: 1.0
   retry_max_delay_s: 8.0
