@@ -1143,6 +1143,73 @@ class TestExpandingCoverage:
         assert final.status is JobStatus.PARTIAL
         assert final.message is not None and "1 localities were skipped" in final.message
 
+    async def _single_area_two_providers(
+        self, google: _PerAreaScraper, osm: _PerAreaScraper
+    ) -> SearchJob:
+        runner, job_repo, _, _ = _make(google, osm)
+        runner.start()
+        try:
+            job = await runner.submit(
+                _query(expand=False, providers=(SourceType.GOOGLE_MAPS, SourceType.OPEN_STREET_MAP))
+            )
+            return await _drain(job_repo, job.job_id)
+        finally:
+            await runner.stop()
+
+    async def test_single_area_an_empty_first_provider_does_not_skip_the_next(self) -> None:
+        # The B1 scenario: Google finds nothing, OSM must still run.
+        google = _PerAreaScraper({}, errors={"Jaipur": NoResultsError()})
+        osm = _PerAreaScraper(
+            {"Jaipur": [_business("m1"), _business("m2")]}, source=SourceType.OPEN_STREET_MAP
+        )
+        final = await self._single_area_two_providers(google, osm)
+
+        assert osm.calls == ["Jaipur"]
+        assert final.leads_found == 2
+        assert final.status is JobStatus.COMPLETED
+
+    async def test_single_area_a_failed_first_provider_ends_partial_with_the_others_leads(
+        self,
+    ) -> None:
+        google = _PerAreaScraper({}, errors={"Jaipur": ParseError("stale selectors")})
+        osm = _PerAreaScraper({"Jaipur": [_business("m1")]}, source=SourceType.OPEN_STREET_MAP)
+        final = await self._single_area_two_providers(google, osm)
+
+        assert final.leads_found == 1
+        assert final.status is JobStatus.PARTIAL
+        assert final.message is not None and "google_maps" in final.message
+
+    async def test_single_area_a_walled_first_provider_does_not_skip_the_next(self) -> None:
+        google = _PerAreaScraper(
+            {"Jaipur": [_business("g1")]}, errors={"Jaipur": CaptchaDetectedError()}
+        )
+        osm = _PerAreaScraper({"Jaipur": [_business("m1")]}, source=SourceType.OPEN_STREET_MAP)
+        final = await self._single_area_two_providers(google, osm)
+
+        assert osm.calls == ["Jaipur"]
+        assert final.leads_found == 2
+        assert final.status is JobStatus.PARTIAL
+
+    async def test_single_area_every_provider_empty_is_completed_with_none(self) -> None:
+        google = _PerAreaScraper({}, errors={"Jaipur": NoResultsError()})
+        osm = _PerAreaScraper(
+            {}, errors={"Jaipur": NoResultsError()}, source=SourceType.OPEN_STREET_MAP
+        )
+        final = await self._single_area_two_providers(google, osm)
+
+        assert final.status is JobStatus.COMPLETED
+        assert final.leads_found == 0
+
+    async def test_single_area_every_provider_failing_fails_the_job(self) -> None:
+        google = _PerAreaScraper({}, errors={"Jaipur": ParseError()})
+        osm = _PerAreaScraper(
+            {}, errors={"Jaipur": ParseError()}, source=SourceType.OPEN_STREET_MAP
+        )
+        final = await self._single_area_two_providers(google, osm)
+
+        assert osm.calls == ["Jaipur"]
+        assert final.status is JobStatus.FAILED
+
     async def test_an_area_stops_mid_stream_once_the_target_is_met(self) -> None:
         # Target 3: the origin gives 1; Area A's stream is cut after its 2nd new
         # lead rather than drained to the end.

@@ -159,6 +159,14 @@ class _RunResult:
     error_message: str | None = None
 
 
+class _ProvidersPartlyFailed(Exception):
+    """A single-area search where some providers got through and others failed."""
+
+    def __init__(self, errors: list[tuple[SourceType, AppError]]) -> None:
+        failed = "; ".join(f"{provider.value}: {error.message}" for provider, error in errors)
+        super().__init__(f"Some providers failed, so results may be incomplete ({failed}).")
+
+
 class SearchRunner:
     """Runs search jobs with per-tenant fairness, enriching each job's leads concurrently."""
 
@@ -491,6 +499,9 @@ class SearchRunner:
             cancelled = await self._scrape_query_into(job, job.query, work_queue, seen=None)
         except NoResultsError:
             return _RunResult(JobStatus.COMPLETED)
+        except _ProvidersPartlyFailed as exc:
+            logger.warning("Some providers failed; finishing PARTIAL.", extra={"reason": str(exc)})
+            return _RunResult(JobStatus.PARTIAL, message=str(exc))
         except (CaptchaDetectedError, BlockedByTargetError, ClientScrapeUnavailableError) as exc:
             # All three mean "we stopped early, keep what we have". A client that
             # went away (its side panel was closed) is not a failure of the search
@@ -776,8 +787,14 @@ class SearchRunner:
 
         Returns True if cancellation was observed mid-scrape. When `seen` is given,
         leads are deduplicated by fingerprint across calls -- how a whole-city
-        search avoids counting a business found in two adjacent areas twice. Scraper
-        errors propagate to the caller, which decides what they mean for the job.
+        search avoids counting a business found in two adjacent areas twice.
+
+        A single-area search (`sweep` None) also isolates providers: one provider's
+        error (no results, a failed request, an anti-bot wall) never stops the
+        providers after it. If none got through, the error propagates for the
+        caller to map (a real failure if there was one, else `NoResultsError`); if
+        some did and others failed, `_ProvidersPartlyFailed` says which, so the job
+        ends PARTIAL instead of hiding the gap.
 
         In an expanding sweep (`sweep` given) each provider is isolated instead: an
         anti-bot wall benches that provider for the rest of the sweep, and any other
@@ -787,17 +804,38 @@ class SearchRunner:
         skipped), else `NoResultsError` (the area is covered, just empty).
         """
         if sweep is None:
+            delivered = False
+            no_results: NoResultsError | None = None
+            errors: list[tuple[SourceType, AppError]] = []
             for provider in query.providers:
-                cancelled = await self._stream_provider(
-                    job,
-                    self._scraper_registry.get(provider),
-                    query,
-                    work_queue,
-                    seen=seen,
-                    target=target,
-                )
-                if cancelled is not None:
-                    return cancelled
+                try:
+                    cancelled = await self._stream_provider(
+                        job,
+                        self._scraper_registry.get(provider),
+                        query,
+                        work_queue,
+                        seen=seen,
+                        target=target,
+                    )
+                except NoResultsError as exc:
+                    no_results = exc
+                    continue
+                except AppError as exc:
+                    logger.warning(
+                        "A provider failed; trying the next one.",
+                        extra={"provider": provider.value, "code": exc.code.value},
+                    )
+                    errors.append((provider, exc))
+                    continue
+                if cancelled:
+                    return True
+                delivered = True
+            if errors and (delivered or no_results is not None):
+                raise _ProvidersPartlyFailed(errors)
+            if errors:
+                raise errors[0][1]
+            if no_results is not None and not delivered:
+                raise no_results
             return False
 
         succeeded = False
