@@ -41,8 +41,10 @@ _MS_PER_S = 1000.0
 # request (connect + headers + body) is also capped at this multiple of it.
 _TOTAL_TIMEOUT_FACTOR = 2.0
 
-# Redirect hops followed by hand when the private-network guard is on (each hop
-# is re-checked, so a public URL cannot bounce the fetch onto an internal host).
+# Redirect hops followed by hand. Always by hand, never by httpx: with the guard
+# on each hop is re-checked (a public URL cannot bounce the fetch onto an
+# internal host), and either way a 3xx body is never read -- httpx would read and
+# inflate it in full, outside the codings limit and the inflate budget.
 # httpx's own default, so a site does not become unreachable by turning the guard on.
 _MAX_REDIRECTS = 20
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -83,6 +85,18 @@ _WHATWG_CHARSETS = frozenset(
         "cp932", "big5hkscs", "cp949", "cp950",
     )
 )  # fmt: skip
+
+# What a browser actually decodes the standard labels with (WHATWG Encoding
+# Standard): the strict codecs reject the Windows/HKSCS/GBK extensions, and a
+# rejected two-byte character swallows the ASCII byte after it -- turning
+# ``info@`` just after one into ``Ainfo@``, ``nfo@`` or ``finfo@``.
+_WHATWG_DECODERS = {
+    "shift_jis": "cp932",
+    "euc_kr": "cp949",
+    "big5": "big5hkscs",
+    "gb2312": "gb18030",
+    "gbk": "gb18030",
+}
 
 # The whole-request deadline (`_TOTAL_TIMEOUT_FACTOR`) restarts on every redirect
 # hop, so a slow http->https->www chain cannot starve the page itself; a chain
@@ -195,9 +209,9 @@ class HttpxClient(HttpClientPort):
             if allow_environment_proxies:
                 mounts = _environment_proxy_mounts()
         self._client = httpx.AsyncClient(
-            # With the guard on, redirects are followed by hand so every hop is
-            # checked; otherwise httpx follows them.
-            follow_redirects=not block_private_networks,
+            # Redirects are followed by hand (`_fetch`), guard on or off: every
+            # hop is vetted and gets its own deadline, and a 3xx body is never read.
+            follow_redirects=False,
             timeout=httpx.Timeout(request_timeout_ms / _MS_PER_S),
             headers=headers,
             # See the class docstring: a supplied transport replaces the network,
@@ -254,7 +268,7 @@ class HttpxClient(HttpClientPort):
         )
 
     async def _fetch(self, url: str) -> tuple[str, int, str, bytes, str | None]:
-        """Follow redirects (by hand with the guard on) and read the final body.
+        """Follow redirects by hand and read the final body (a 3xx body is never read).
 
         Returns ``(final_url, status_code, media_type, body, charset)``. Each hop
         gets its own whole-request deadline, within `_DEADLINE_HOPS` of them in
@@ -274,11 +288,7 @@ class HttpxClient(HttpClientPort):
             try:
                 async with asyncio.timeout_at(hop_deadline), self._open(target) as response:
                     location = response.headers.get("location")
-                    if (
-                        self._block_private
-                        and response.status_code in _REDIRECT_STATUSES
-                        and location
-                    ):
+                    if response.status_code in _REDIRECT_STATUSES and location:
                         target = urljoin(target, location)
                         continue
                     final_url = target if self._block_private else str(response.url)
@@ -440,7 +450,8 @@ def _known_encoding(charset: str | None) -> str:
 
     Unknown names (``utf8mb4``), codecs that are not text encodings at all
     (``base64``, ``rot13``, ``zlib`` -- all `codecs.lookup` would accept) and text
-    codecs no browser honours (``utf-7``, ``punycode``) fall back.
+    codecs no browser honours (``utf-7``, ``punycode``) fall back. A standard
+    label is decoded with the superset a browser uses (``Shift_JIS`` as cp932).
     """
     if charset:
         try:
@@ -448,7 +459,7 @@ def _known_encoding(charset: str | None) -> str:
         except LookupError:
             return "utf-8"
         if name in _WHATWG_CHARSETS:
-            return name
+            return _WHATWG_DECODERS.get(name, name)
     return "utf-8"
 
 
@@ -559,7 +570,14 @@ class _InflaterChain:
 
     @property
     def eof(self) -> bool:
-        return self._layers[0].eof
+        """Whether any layer's stream has ended.
+
+        `_layers` runs outermost first. Once an inner layer (the page itself)
+        ends, whatever the outer layers still hold is trailing junk; once an outer
+        layer ends, the inner ones can get no more input. Either way nothing more
+        of the page can come.
+        """
+        return any(layer.eof for layer in self._layers)
 
     def feed(self, data: bytes, limit: int) -> bytes:
         """Push `data` through every layer, draining held-back input up to `limit`."""
@@ -584,7 +602,7 @@ class _InflaterChain:
             data = b""
             out.append(chunk)
             produced += len(chunk)
-            if produced >= limit or self._backlog() == 0:
+            if produced >= limit or self.eof or self._backlog() == 0:
                 break
             if not chunk and self._backlog() == backlog:
                 break  # no layer can make progress without more input

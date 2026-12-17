@@ -88,16 +88,30 @@ class TestOnlyUnsentRequestsAreRefunded:
             httpx.ConnectTimeout("connect timed out", request=_REQUEST),
             httpx.ProxyError("proxy refused", request=_REQUEST),
             httpx.PoolTimeout("pool exhausted", request=_REQUEST),
-            # Round 2 #9: a bad character in the key fails before anything is sent.
-            UnicodeEncodeError("ascii", "k\u00e9y", 1, 2, "ordinal not in range(128)"),
-            httpx.LocalProtocolError("Illegal header value b'k\\ney'"),
-            ValueError("bad header"),
         ],
     )
     async def test_a_request_that_never_left_is_refunded(self, cause: BaseException) -> None:
         budget = DailyRequestBudget(5)
         with pytest.raises(ExternalServiceError):
             await _client(_FailingHttp(cause), budget).search("q", page_size=20)
+        assert budget.used == 0
+
+    @pytest.mark.parametrize(
+        "cause",
+        [
+            # Round 2 #9 / round 3 R8: a bad character in the key fails before
+            # anything is sent -- refunded, and a wall, since no retry can succeed.
+            UnicodeEncodeError("ascii", "k\u00e9y", 1, 2, "ordinal not in range(128)"),
+            httpx.LocalProtocolError("Illegal header value b'k\\ney'"),
+            ValueError("bad header"),
+        ],
+    )
+    async def test_an_unsendable_request_is_a_refunded_wall(self, cause: BaseException) -> None:
+        budget = DailyRequestBudget(5)
+        with pytest.raises(BlockedByTargetError) as caught:
+            await _client(_FailingHttp(cause), budget).search("q", page_size=20)
+        assert caught.value.retryable is False
+        assert caught.value.details["key_problem"] == ["KEY_UNSENDABLE"]
         assert budget.used == 0
 
     @pytest.mark.parametrize(

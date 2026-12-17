@@ -376,5 +376,16 @@ class TestApiKeyHygiene:
         with pytest.raises(ValidationError, match="whitespace"):
             GooglePlacesSection(enabled=True, api_key="AIza Key")
 
+    @pytest.mark.parametrize(
+        "key",
+        ["AIzaK\u00e9y", "AIza\u200bKey", "AIza\x00Key", "AIza\x7fKey"],
+        ids=["non-ascii", "zero-width-space", "nul", "del"],
+    )
+    def test_a_key_a_header_cannot_carry_is_refused(self, key: str) -> None:
+        # Round 3 R8: such a key used to pass and then fail every request at send
+        # time, as a retryable error a sweep kept retrying.
+        with pytest.raises(ValidationError, match="printable ASCII"):
+            GooglePlacesSection(enabled=True, api_key=key)
+
     def test_the_default_daily_cap_fits_a_31_day_month_in_the_free_tier(self) -> None:
         assert GooglePlacesSection().max_requests_per_day * 31 <= 1000

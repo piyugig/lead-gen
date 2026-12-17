@@ -167,7 +167,7 @@ class TestEastAsianWindowsCharsets:
             ("Windows-31J", "cp932"),
             ("MS932", "cp932"),
             ("cp932", "cp932"),
-            ("Shift_JIS", "shift_jis"),
+            ("Shift_JIS", "cp932"),  # the WHATWG decoder for the label (round 3, R3)
             ("Big5-HKSCS", "big5hkscs"),
             ("cp949", "cp949"),
             ("cp950", "cp950"),

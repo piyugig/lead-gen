@@ -115,6 +115,8 @@ _NEVER_SENT = (
     httpx.LocalProtocolError,
     ValueError,
 )
+# Of those, the ones no retry can fix: the request itself cannot be written.
+_UNSENDABLE: tuple[type[BaseException], ...] = (httpx.LocalProtocolError, ValueError)
 # A quota unit of "1/d/{project}" (per day) or a limit name like
 # "SearchTextRequestsPerDayPerProject".
 _PER_DAY_QUOTA = re.compile(r"(?:^|/)d(?:/|$)|PerDay", re.IGNORECASE)
@@ -225,6 +227,17 @@ class PlacesTextSearchClient:
         except WebsiteUnreachableError as exc:
             if _never_sent(exc):
                 self._budget.refund(charged_on)
+            if _cause_of_type(exc, _UNSENDABLE) is not None:
+                # The request could not be written at all -- in practice a key with
+                # a character no header can carry. Every retry fails the same way,
+                # so this is a wall: bench the provider instead of retrying it for
+                # the rest of a sweep.
+                raise BlockedByTargetError(
+                    "The request to Google Places could not be sent; check "
+                    "google_places.api_key for spaces or non-ASCII characters.",
+                    details={"service": _SERVICE, "key_problem": ["KEY_UNSENDABLE"]},
+                    cause=exc,
+                ) from exc
             raise ExternalServiceError(
                 "Could not reach the Google Places API.", details={"service": _SERVICE}, cause=exc
             ) from exc
@@ -252,14 +265,21 @@ class PlacesTextSearchClient:
 
 def _never_sent(exc: BaseException) -> bool:
     """Whether the cause chain shows the request never left the process."""
+    return _cause_of_type(exc, _NEVER_SENT) is not None
+
+
+def _cause_of_type(
+    exc: BaseException, types: tuple[type[BaseException], ...]
+) -> BaseException | None:
+    """The first exception in `exc`'s cause chain that is one of `types`."""
     seen: set[int] = set()
     current: BaseException | None = exc.__cause__
     while current is not None and id(current) not in seen:
-        if isinstance(current, _NEVER_SENT):
-            return True
+        if isinstance(current, types):
+            return current
         seen.add(id(current))
         current = current.__cause__
-    return False
+    return None
 
 
 def _json(text: str) -> Any:

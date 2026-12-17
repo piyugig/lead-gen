@@ -539,6 +539,10 @@ class GooglePlacesSection(Section):
         key = value.strip()
         if any(character.isspace() for character in key):
             raise ValueError("google_places.api_key must not contain whitespace.")
+        # Sent as an HTTP header, which carries printable ASCII only: a non-ASCII
+        # or control character would fail every request at send time.
+        if any(not ("!" <= character <= "~") for character in key):
+            raise ValueError("google_places.api_key must contain only printable ASCII characters.")
         return key
 
     @model_validator(mode="after")

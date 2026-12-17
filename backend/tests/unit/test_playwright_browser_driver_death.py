@@ -9,6 +9,7 @@ browser is running.
 from __future__ import annotations
 
 import pytest
+from playwright._impl._errors import TargetClosedError
 
 from app.core.config import Settings
 from app.core.exceptions import BrowserError, ParseError
@@ -156,5 +157,21 @@ async def test_any_error_from_a_disconnected_browser_marks_it_dead(settings: Set
     with pytest.raises(BrowserError):
         await browser.fetch("https://maps.example/")
 
+    assert browser._browser is None
+    assert browser.health_snapshot()["state"] == "crashed"
+
+
+async def test_a_target_closed_error_while_still_connected_marks_the_browser_dead(
+    settings: Settings,
+) -> None:
+    # Round 3 R2: newer Playwright raises TargetClosedError (a Playwright Error)
+    # for a dead driver while `is_connected()` stays True. It used to be read as
+    # an ordinary navigation failure, so the dead engine was kept for good.
+    browser, _ = _browser_with(settings, TargetClosedError())
+
+    with pytest.raises(BrowserError) as caught:
+        await browser.fetch("https://maps.example/")
+
+    assert caught.value.retryable is True
     assert browser._browser is None
     assert browser.health_snapshot()["state"] == "crashed"

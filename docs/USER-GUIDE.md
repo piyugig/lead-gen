@@ -132,8 +132,14 @@ in two adjacent areas is counted once.
   30 min**) or the area ceiling `max_expansion_areas` (default **300**) → **PARTIAL**,
   with a note like "Found N of M requested leads before the time budget was reached".
 
-An area that errors or is blocked is skipped, never fatal; if some areas were
-skipped before the target was met, the job ends **PARTIAL**.
+An area that errors or is blocked is skipped and the search goes on; if some
+areas were skipped before the target was met, the job ends **PARTIAL**.
+
+The exception is a search that found **no lead at all**. It ends **FAILED**, with
+the same error code a single-spot search would give, when no provider got through
+in any area and at least one of them failed or was blocked (a CAPTCHA, a refused
+API key), or when every provider was blocked. A browser search that never started
+because the side panel was closed, on its own, still ends **PARTIAL**.
 
 **To search only one spot** (a single neighbourhood, no expansion), tick
 **Search only this exact location**. Then Max results just caps that one query

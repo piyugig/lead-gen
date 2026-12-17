@@ -139,9 +139,12 @@ class _SweepStats:
     # The wall error behind each `blocked` entry, for the job's error_code when a
     # sweep is walled before it delivers anything.
     walls: dict[SourceType, AppError] = field(default_factory=dict)
-    # Non-wall provider errors, in the order they happened, so a sweep that never
-    # got through anywhere fails with the same code a single-area search would.
-    errors: list[AppError] = field(default_factory=list)
+    # The first non-wall provider error, so a sweep that never got through
+    # anywhere fails with the same code a single-area search would. Only the first
+    # is kept, and only its code and message (`_RecordedFailure`): holding every
+    # area's exception would pin its traceback -- and the page HTML in its frames'
+    # locals -- until the job ends. Every later non-wall error ranks the same.
+    first_error: AppError | None = None
     # Whether any provider got through in any area (leads, or a clean "nothing
     # here"). A sweep that was never covered anywhere is a failure, not a PARTIAL.
     covered: bool = False
@@ -173,6 +176,20 @@ class _RunResult:
     message: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+
+
+class _RecordedFailure(AppError):
+    """A provider failure's code and message, without its traceback, locals or cause.
+
+    What an expanding sweep keeps of its first non-wall error: enough to fail the
+    job with the right code and message, and nothing that pins memory. Not a wall
+    and not `ClientScrapeUnavailableError`, so it ranks as the failure it records
+    (`_rank_errors`); a sweep only ever records non-wall errors here.
+    """
+
+    def __init__(self, error: AppError) -> None:
+        super().__init__(error.message)
+        self.code = error.code
 
 
 class _ProvidersPartlyFailed(Exception):
@@ -547,8 +564,14 @@ class SearchRunner:
         self, job: SearchJob, work_queue: asyncio.Queue[Lead]
     ) -> _RunResult:
         """Scrape the single requested location, mapping each outcome to a state."""
+        # Every provider that failed, so a FAILED message can still name the
+        # providers that were walled or unavailable next to the one it reports
+        # (the side-panel hint of an unclaimed client scrape, say).
+        failed: list[tuple[SourceType, AppError]] = []
         try:
-            cancelled = await self._scrape_query_into(job, job.query, work_queue, seen=None)
+            cancelled = await self._scrape_query_into(
+                job, job.query, work_queue, seen=None, failed=failed
+            )
         except NoResultsError:
             return _RunResult(JobStatus.COMPLETED)
         except _ProvidersPartlyFailed as exc:
@@ -566,7 +589,10 @@ class SearchRunner:
             return _RunResult(
                 JobStatus.FAILED,
                 error_code=exc.code.value,
-                error_message=f"The search was blocked before any lead was found: {exc.message}",
+                error_message=(
+                    f"The search was blocked before any lead was found: {exc.message}"
+                    f"{_other_walls_note(failed, exc)}"
+                ),
             )
         except ClientScrapeUnavailableError as exc:
             # "We stopped early, keep what we have". A client that
@@ -580,7 +606,9 @@ class SearchRunner:
         except AppError as exc:
             logger.warning("Scrape failed.", extra={"code": exc.code.value, "reason": exc.message})
             return _RunResult(
-                JobStatus.FAILED, error_code=exc.code.value, error_message=exc.message
+                JobStatus.FAILED,
+                error_code=exc.code.value,
+                error_message=f"{exc.message}{_other_walls_note(failed, exc)}",
             )
         except Exception:  # an unexpected bug fails the job rather than hanging it
             logger.exception("Unexpected error during scrape.")
@@ -608,12 +636,16 @@ class SearchRunner:
         (nearest-first within it); only if still short does Phase 2 spill into
         nearby districts/cities, out to `max_expansion_radius_km`. Both phases are
         bounded by a wall-clock budget and an absolute area ceiling, so the search
-        always terminates; an area that errors or hits an anti-bot wall is skipped,
-        never fatal.
+        always terminates; an area that errors or hits an anti-bot wall is skipped
+        and the sweep goes on.
 
         Terminal state: COMPLETED if the target is met or every reachable area was
         searched cleanly; PARTIAL if a limit cut it short, or areas were skipped
-        before the target was met; CANCELLED on request.
+        before the target was met; CANCELLED on request. A sweep that found no lead
+        at all ends FAILED instead (`_failed_before_any_lead`) when no provider got
+        through in any area and one of them failed or was walled (an unavailable
+        client scrape alone stays PARTIAL), or when every provider was walled out by
+        a CAPTCHA or a block -- the same outcome a single-area search would have.
         """
         query = job.query
         target = query.max_results
@@ -870,6 +902,7 @@ class SearchRunner:
         seen: set[Fingerprint] | None,
         target: int | None = None,
         sweep: _SweepStats | None = None,
+        failed: list[tuple[SourceType, AppError]] | None = None,
     ) -> bool:
         """Scrape every provider for one query, enqueuing each newly-built lead.
 
@@ -882,14 +915,16 @@ class SearchRunner:
         providers after it. If none got through, the error propagates for the
         caller to map (the error `_rank_errors` picks, else `NoResultsError`); if
         some did and others failed, `_ProvidersPartlyFailed` says which, so the job
-        ends PARTIAL instead of hiding the gap.
+        ends PARTIAL instead of hiding the gap. `failed`, when given, collects
+        every provider error, for the caller's message.
 
         In an expanding sweep (`sweep` given) each provider is isolated instead: an
         anti-bot wall benches that provider for the rest of the sweep, and any other
-        error (no results, a failed or rejected request) only ends that provider's
-        turn in this area -- the next provider still runs. Only when no provider got
-        through is an error raised: a real failure if there was one (the area is
-        skipped), else `NoResultsError` (the area is covered, just empty).
+        error (no results, a failed or rejected request, an unexpected bug recorded
+        as INTERNAL_ERROR) only ends that provider's turn in this area -- the next
+        provider still runs. Only when no provider got through is an error raised:
+        a real failure if there was one (the area is skipped), else
+        `NoResultsError` (the area is covered, just empty).
         """
         # Cancellation is checked before each provider and after each failure: a
         # cancel can surface as a provider error (the client broker aborting its
@@ -927,6 +962,8 @@ class SearchRunner:
                         extra={"provider": provider.value, "code": exc.code.value},
                     )
                     errors.append((provider, exc))
+                    if failed is not None:
+                        failed.append((provider, exc))
                     # Leads streamed before the failure are real and already queued.
                     delivered = delivered or enqueued.value > 0
                     continue
@@ -988,7 +1025,22 @@ class SearchRunner:
                     },
                 )
                 failures.append(exc)
-                sweep.errors.append(exc)
+                if sweep.first_error is None:
+                    sweep.first_error = _RecordedFailure(exc)
+                continue
+            except Exception:
+                # A bug in one provider must not decide the area's outcome by
+                # running first: like any other failure, it ends only its own turn.
+                if job.job_id in self._cancelled:
+                    return True
+                logger.exception(
+                    "A provider failed unexpectedly in this area; trying the next one.",
+                    extra={"provider": provider.value, "area": query.location},
+                )
+                internal = AppError("An unexpected error occurred during the search.")
+                failures.append(internal)
+                if sweep.first_error is None:
+                    sweep.first_error = internal
                 continue
             succeeded = True
             sweep.covered = True
@@ -1186,7 +1238,8 @@ def _failed_before_any_lead(stop: _Stop, stats: _SweepStats) -> _RunResult | Non
     every provider was walled out of fails -- the existing wall rule.
     """
     if not stats.covered:
-        ranked = _rank_errors([*stats.walls.values(), *stats.errors])
+        recorded = [] if stats.first_error is None else [stats.first_error]
+        ranked = _rank_errors([*stats.walls.values(), *recorded])
     elif stop is _Stop.BLOCKED:
         ranked = _rank_errors(stats.walls.values())
     else:
@@ -1200,6 +1253,22 @@ def _failed_before_any_lead(stop: _Stop, stats: _SweepStats) -> _RunResult | Non
         if stats.blocked:
             message += f" Some providers were blocked ({_blocked_summary(stats)})."
     return _RunResult(JobStatus.FAILED, error_code=ranked.code.value, error_message=message)
+
+
+def _other_walls_note(failed: list[tuple[SourceType, AppError]], reported: AppError) -> str:
+    """A note naming the walled or unavailable providers besides the one reported.
+
+    A single-area FAILED message reports one error; without this, the hint another
+    provider left (an unclaimed client scrape's "open the side panel") is lost.
+    """
+    others = [
+        f"{provider.value}: {error.message}"
+        for provider, error in failed
+        if error is not reported and isinstance(error, _WALL_ERRORS)
+    ]
+    if not others:
+        return ""
+    return f" Some providers were blocked ({'; '.join(others)})."
 
 
 def _blocked_summary(stats: _SweepStats) -> str:

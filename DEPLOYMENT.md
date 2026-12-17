@@ -135,9 +135,18 @@ which matters because a single expanding search may legitimately run for the ful
 | `LG_JOBS__BROWSERLESS_SCRAPE_CONCURRENCY` | `3` | The same for HTTP-only providers (OpenStreetMap via Nominatim/Overpass). Wider because the constraint there is the free endpoint's politeness policy, not this server's resources. |
 | `LG_JOBS__GLOBAL_ENRICHMENT_CONCURRENCY` | `10` | Website fetches (email/socials harvesting) in flight across **all** jobs. Stops parallel jobs from multiplying `lead_enrichment_concurrency` into something that behaves like a crawler. |
 | `LG_JOBS__LEAD_ENRICHMENT_CONCURRENCY` | `5` | Website fetches in flight **within** one job. The global cap above is the real limit when several jobs run. |
-| `LG_JOBS__MAX_AREA_TIME_BUDGET_S` | `1800.0` | Hard wall-clock stop for one auto-expanding search (~30 min). On reaching it the job stops opening new areas and finishes `PARTIAL` — it never runs forever. |
-| `LG_JOBS__MAX_EXPANSION_AREAS` | `300` | Second backstop: localities one expanding search may sweep. Reaching it also finishes `PARTIAL`. |
+| `LG_JOBS__MAX_AREA_TIME_BUDGET_S` | `1800.0` | Hard wall-clock stop for one auto-expanding search (~30 min). On reaching it the job stops opening new areas and finishes `PARTIAL` — it never runs forever. (A sweep that found no lead at all can end `FAILED` instead; see the note below this table.) |
+| `LG_JOBS__MAX_EXPANSION_AREAS` | `300` | Second backstop: localities one expanding search may sweep. Reaching it also finishes `PARTIAL` (with the same no-lead exception). |
 | `LG_JOBS__MAX_EXPANSION_RADIUS_KM` | `60.0` | How far expansion reaches into neighbouring districts once the origin's own city is exhausted. 60 km spans a metro and its satellite towns. |
+
+An area that errors or is walled is skipped and the sweep goes on, so a limit or
+a skipped area normally ends the job `PARTIAL`. The exception is a sweep that
+found **no lead at all**: it ends `FAILED`, with the same error code a
+single-area search would give, when no provider got through in any area (no
+leads and no clean "nothing here") and at least one of them failed or hit a
+CAPTCHA/block, or when every provider was walled out by a CAPTCHA or a block. A
+client scrape that nobody ran (side panel closed), on its own, still ends
+`PARTIAL`.
 
 Two of these interact with storage, and the default reflects it:
 
@@ -166,7 +175,7 @@ other, and it costs nothing.
 | Variable | Default | Purpose |
 |---|---|---|
 | `LG_CLIENT_SCRAPE__GOOGLE_EXECUTION` | `server` | `server`: this backend scrapes Google itself, from its own IP. `client`: each user's extension scrapes in their own browser and posts the results back. **Mutually exclusive** — in `client` mode the server-side Google provider is not registered, so it cannot be selected by accident. |
-| `LG_CLIENT_SCRAPE__CLAIM_TIMEOUT_S` | `60.0` | How long a published task waits for a browser to take it. Exceeding it means nobody is listening — usually the side panel is closed — and the job finishes `PARTIAL` saying so. |
+| `LG_CLIENT_SCRAPE__CLAIM_TIMEOUT_S` | `60.0` | How long a published task waits for a browser to take it. Exceeding it means nobody is listening — usually the side panel is closed. If that was the only provider, the job finishes `PARTIAL` saying so; if another provider failed or was blocked and nothing got through, the job finishes `FAILED` with that provider's error code, and the message still names the closed panel. |
 | `LG_CLIENT_SCRAPE__IDLE_TIMEOUT_S` | `120.0` | How long a claimed task may go silent before it is presumed dead. Must exceed the slowest single page a client will scrape, or a working scrape is declared dead mid-run. |
 | `LG_CLIENT_SCRAPE__MAX_BATCH_SIZE` | `100` | Records one delivery may carry. |
 | `LG_CLIENT_SCRAPE__MAX_RECORDS_MULTIPLIER` | `3.0` | Ceiling on a task's total records, as a multiple of the search's own `max_results`. Above 1 because deduplication happens after delivery. |

@@ -230,10 +230,11 @@ class InMemoryClientScrapeBroker(ClientScrapeBrokerPort):
     def _unavailable(self, entry: _OpenTask) -> ClientScrapeUnavailableError:
         """The error for a client that never arrived, or stopped answering."""
         if entry.claimed:
+            # No word on leads already sent: the job's state says whether any were
+            # kept (PARTIAL), and this message also lands in FAILED results.
             message = (
                 "The browser running this search stopped responding "
-                f"(no activity for {self._idle_timeout_s:.0f}s). "
-                "The leads it had already sent were kept."
+                f"(no activity for {self._idle_timeout_s:.0f}s)."
             )
             reason = "idle"
         else:

@@ -30,6 +30,11 @@ from playwright.async_api import (
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+try:  # Exported publicly in newer releases; private (but present) since 1.41.
+    from playwright.async_api import TargetClosedError  # type: ignore[attr-defined,unused-ignore]
+except ImportError:  # pragma: no cover - depends on the installed Playwright
+    from playwright._impl._errors import TargetClosedError
+
 from app.common.proxy import ProxyConfig
 from app.core.config import ScrapingSection, Settings
 from app.core.exceptions import AppError, BrowserError, OperationTimeoutError, ParseError
@@ -166,6 +171,18 @@ class PlaywrightBrowser(BrowserPort):
         except PlaywrightTimeoutError as exc:
             raise OperationTimeoutError(
                 f"Timed out ({action}) {url}.", details={"url": url}, cause=exc
+            ) from exc
+        except TargetClosedError as exc:
+            # Newer Playwright reports a dead driver (or a crashed Chromium) as
+            # TargetClosedError while `is_connected()` still says True. Treating it
+            # as an ordinary navigation failure would keep the dead engine and fail
+            # every later scrape until a restart, so drop it and relaunch next time.
+            # A page or context that closed on its own costs one relaunch at most.
+            await self._mark_dead()
+            raise BrowserError(
+                "The browser closed unexpectedly; it will be restarted.",
+                details={"url": url},
+                cause=exc,
             ) from exc
         except PlaywrightError as exc:
             raise BrowserError(

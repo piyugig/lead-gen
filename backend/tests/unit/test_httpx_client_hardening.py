@@ -90,7 +90,7 @@ class TestCharsetAllowlist:
 
     @pytest.mark.parametrize(
         ("charset", "codec"),
-        [("windows-1252", "cp1252"), ("Shift_JIS", "shift_jis"), ("ISO-8859-1", "iso8859-1")],
+        [("windows-1252", "cp1252"), ("Shift_JIS", "cp932"), ("ISO-8859-1", "iso8859-1")],
     )
     def test_a_web_charset_is_kept(self, charset: str, codec: str) -> None:
         assert _known_encoding(charset) == codec
