@@ -513,7 +513,7 @@ class TestThirdReviewRegressions:
             response = await client.get("https://bomb.test/")
         finally:
             await client.aclose()
-        assert requested_encodings == ["identity"]
+        assert requested_encodings == ["gzip, deflate"]
         assert len(response.text) == 100_000
 
     async def test_a_gzipped_page_is_still_read(self, settings: Settings) -> None:
@@ -807,7 +807,7 @@ class TestRedirectLimit:
 
 
 class TestEnvironmentProxies:
-    async def test_environment_proxies_are_honoured_with_the_guard_on(
+    async def test_environment_proxies_are_honoured_with_the_guard_on_when_allowed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
@@ -816,7 +816,12 @@ class TestEnvironmentProxies:
         monkeypatch.setenv("HTTPS_PROXY", "http://egress.example:3128")
         monkeypatch.setenv("NO_PROXY", "intranet.example")
 
-        client = HttpxClient(user_agent="ua", request_timeout_ms=1000, block_private_networks=True)
+        client = HttpxClient(
+            user_agent="ua",
+            request_timeout_ms=1000,
+            block_private_networks=True,
+            allow_environment_proxies=True,
+        )
         try:
             default_pool = client._client._transport._pool  # type: ignore[attr-defined]
             mounts = client._client._mounts  # type: ignore[attr-defined]

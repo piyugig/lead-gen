@@ -362,6 +362,12 @@ class EnrichmentSection(Section):
     # Refuse to fetch loopback/private/link-local/internal hosts (SSRF guard). Only
     # a test that serves a site from 127.0.0.1 turns this off.
     block_private_networks: bool = True
+    # Route enrichment through HTTP(S)_PROXY/ALL_PROXY from the environment. Off by
+    # default: behind a proxy the guard can only vet a URL's shape, not where its
+    # name resolves (``169.254.169.254.nip.io``). Turn on only for a host that can
+    # reach the internet solely through such a proxy. `proxy.use_for_enrichment`
+    # (a configured proxy) is unaffected.
+    allow_environment_proxies: bool = False
     # A coherent crawler identity, its own knob (separate from the stealth scraper
     # UA), sent on every enrichment request.
     user_agent: str = Field(min_length=1)
@@ -472,6 +478,10 @@ class OpenStreetMapSection(Section):
     # Upper bound on elements Overpass returns for one query (a scrape cap that
     # complements the request's own max_results).
     max_elements: int = Field(gt=0)
+    # How many Nominatim / Overpass requests may be in flight at once, process-wide
+    # (per service). Request starts are also spaced (Nominatim: 1/s), but spacing
+    # alone lets slow Overpass queries pile up and earn 429s.
+    max_concurrent_requests: int = Field(default=2, ge=1)
     # Retry/backoff for the (idempotent) geocode + Overpass calls, built into a
     # `RetryPolicy` by the container. Only transient failures are retried.
     retry_max_attempts: int = Field(ge=1)
@@ -638,6 +648,11 @@ def _resolve_environment() -> Environment:
             details={"provided": raw, "valid": [e.value for e in Environment]},
             cause=exc,
         ) from exc
+
+
+# The development-only mock secret committed in config/default.yaml. Starting with
+# auth enabled while it is still in use is refused (see Settings).
+SHIPPED_MOCK_SECRET: Final[str] = "dev-only-mock-secret-change-me-in-production-32b"  # noqa: S105 -- the public dev value the guard refuses
 
 
 class AuthSection(Section):
@@ -854,6 +869,30 @@ class Settings(BaseSettings):
             ),
             YamlConfigSource(settings_cls, DEFAULT_CONFIG_FILE, required=True),
         )
+
+    @model_validator(mode="after")
+    def _refuse_the_shipped_mock_secret(self) -> Settings:
+        """Refuse to start with auth on, mode='mock' and the committed mock secret.
+
+        That secret is in the repository, so anyone could mint a valid token for
+        such an instance. docker-compose.yml already refuses to start without a
+        secret of its own; this guard covers every other way of starting the app
+        (k8s, a bare `uvicorn`). The test environment is exempt so fixtures can
+        enable auth with the default config.
+        """
+        auth = self.auth
+        if (
+            auth.enabled
+            and auth.mode == "mock"
+            and auth.mock_secret == SHIPPED_MOCK_SECRET
+            and not self.app.is_test
+        ):
+            raise ValueError(
+                "auth is enabled in mode 'mock' with the mock_secret committed in "
+                "config/default.yaml. Set LG_AUTH__MOCK_SECRET to 32+ random characters "
+                "(or turn auth off with LG_AUTH__ENABLED=false)."
+            )
+        return self
 
     # --- Derived paths -----------------------------------------------------
     @property

@@ -186,6 +186,11 @@ enrichment:
   # The most bytes downloaded per page (2 MiB). A business "website" that is really
   # a video or a huge dump is cut off here instead of exhausting container memory.
   max_response_bytes: 2097152
+  # Honour HTTP(S)_PROXY/ALL_PROXY from the environment for enrichment. Off: behind
+  # a proxy the SSRF guard cannot check where a name resolves, so a public name
+  # pointing at an internal address would get through. Enable only when the host
+  # can reach the internet solely through such a proxy.
+  allow_environment_proxies: false
   # A coherent desktop User-Agent, its own knob (separate from the stealth
   # scraper's) so business sites serve the plain crawler ordinary content.
   user_agent: >-
@@ -291,6 +296,8 @@ openstreetmap:
   request_timeout_ms: 30000
   # Upper bound on elements Overpass returns for one query.
   max_elements: 500
+  # Nominatim / Overpass requests in flight at once, process-wide, per service.
+  max_concurrent_requests: 2
   # Retry/backoff for the idempotent geocode + Overpass calls.
   retry_max_attempts: 3
   retry_base_delay_s: 1.0

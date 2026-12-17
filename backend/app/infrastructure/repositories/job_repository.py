@@ -60,6 +60,19 @@ class SqlJobRepository(JobRepositoryPort):
             extra={"job_id": job.job_id, "status": job.status.value},
         )
 
+    async def transition(self, job: SearchJob, *, expected: JobStatus) -> bool:
+        stmt = (
+            update(SearchJobORM)
+            .where(
+                SearchJobORM.job_id == job.job_id,
+                SearchJobORM.status == expected.value,
+            )
+            .values(**job_mutable_values(job))
+        )
+        async with self._session_factory() as session, session.begin():
+            result = await session.execute(stmt)
+            return cast("CursorResult[Any]", result).rowcount > 0
+
     async def update_progress(self, job: SearchJob) -> bool:
         stmt = (
             update(SearchJobORM)

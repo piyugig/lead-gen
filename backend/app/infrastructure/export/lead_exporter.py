@@ -26,10 +26,10 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from collections.abc import Sequence
 
 from openpyxl import Workbook
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 from app.domain.entities import Lead
 from app.domain.ports.exporter import ExporterPort
@@ -70,9 +70,16 @@ def _csv_safe(value: str) -> str:
     return f"'{value}" if value.startswith(_FORMULA_TRIGGERS) else value
 
 
+# Code points XML 1.0 cannot carry: C0 controls other than tab/LF/CR, lone
+# surrogates (they cannot be encoded as UTF-8 at all) and the noncharacters
+# U+FFFE/U+FFFF. openpyxl's own ILLEGAL_CHARACTERS_RE covers only the controls,
+# so the last two would still produce a workbook Excel refuses to open.
+_XML_ILLEGAL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
 def _xlsx_safe(value: object) -> object:
-    """Strip the control characters openpyxl rejects from a string cell value."""
-    return ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value
+    """Strip the characters an XLSX (XML) cell cannot hold from a string value."""
+    return _XML_ILLEGAL_RE.sub("", value) if isinstance(value, str) else value
 
 
 class LeadExporter(ExporterPort):

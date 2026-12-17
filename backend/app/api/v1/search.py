@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.api.deps import (
     ClientScrapeBrokerDep,
@@ -62,6 +62,9 @@ from app.schemas.search import (
 logger = get_logger(__name__)
 
 router = APIRouter(tags=["search"])
+
+# Largest page `/results` serves when a client asks for one.
+RESULTS_PAGE_MAX = 1000
 
 
 @router.post(
@@ -159,11 +162,26 @@ async def get_results(
     principal: SubscribedPrincipalDep,
     jobs: JobRepositoryDep,
     job_leads: JobLeadRepositoryDep,
+    limit: int | None = Query(
+        default=None,
+        ge=1,
+        le=RESULTS_PAGE_MAX,
+        description="Page size. Omit to get every lead (the default the n8n flow relies on).",
+    ),
+    offset: int = Query(default=0, ge=0, description="Leads to skip, in discovery order."),
 ) -> SearchResultsResponse:
-    """Return the leads a job produced, in discovery order."""
+    """Return the leads a job produced, in discovery order.
+
+    Without `limit` and `offset` the whole job comes back, as before. `total` is
+    the job's full lead count either way, so a client can page through it.
+    """
     await _require_owned_job(jobs, job_id, principal)
-    leads = await job_leads.list_for_job(job_id)
-    return SearchResultsResponse.from_domain(job_id, leads)
+    leads = await job_leads.list_for_job(job_id, limit=limit, offset=offset)
+    if limit is None and offset == 0:
+        total = len(leads)
+    else:
+        total = await job_leads.count_for_job(job_id)
+    return SearchResultsResponse.from_domain(job_id, leads, total=total, offset=offset, limit=limit)
 
 
 _XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

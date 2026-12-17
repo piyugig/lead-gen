@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from app.domain.entities import GeoPoint, Lead, Location, SearchJob
-from app.domain.enums import LeadStatus
+from app.domain.enums import JobStatus, LeadStatus
 from app.domain.value_objects import Fingerprint
 
 
@@ -100,6 +100,17 @@ class JobRepositoryPort(ABC):
         adapter's job is only to make the new state durable.
         """
 
+    async def transition(self, job: SearchJob, *, expected: JobStatus) -> bool:
+        """Write this job's new state, but only if the stored row is still `expected`.
+
+        Returns False when the stored job has already moved on, so a start or a
+        restart-recovery close can never overwrite what another process wrote in
+        between (a rolling deploy runs two processes against one database).
+        Adapters that can make the write conditional should override this.
+        """
+        await self.update(job)
+        return True
+
     async def update_progress(self, job: SearchJob) -> bool:
         """Write a running job's progress, but only while it is still `RUNNING`.
 
@@ -160,8 +171,14 @@ class JobLeadRepositoryPort(ABC):
         """
 
     @abstractmethod
-    async def list_for_job(self, job_id: str) -> Sequence[Lead]:
-        """Return the job's leads, in the order they were discovered."""
+    async def list_for_job(
+        self, job_id: str, *, limit: int | None = None, offset: int = 0
+    ) -> Sequence[Lead]:
+        """Return the job's leads, in the order they were discovered.
+
+        `limit=None` returns every lead from `offset` on. Callers that read a whole
+        job in one go (the export, the n8n flow) rely on that default.
+        """
 
     async def count_for_job(self, job_id: str) -> int:
         """How many leads are linked to the job. Adapters should count in place."""

@@ -31,6 +31,19 @@ never commit it.
 echo "LG_AUTH__MOCK_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" >> .env
 ```
 
+On Windows (PowerShell):
+
+```powershell
+Add-Content -Encoding ascii .env "LG_AUTH__MOCK_SECRET=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+```
+
+Or open `.env` in an editor and add `LG_AUTH__MOCK_SECRET=` followed by 32+ random
+characters.
+
+Outside Docker (k8s, a bare `uvicorn`), the app itself refuses to start when auth
+is on in `mock` mode and the secret is still the one committed in
+`config/default.yaml`.
+
 Then build and start:
 
 ```bash
@@ -181,8 +194,9 @@ replica needs shared state (Redis) in both places first.
 service closes every job still marked `PENDING`/`RUNNING`, because its job queue
 lives in memory and a restart orphans them. If the new pod starts while the old
 one is still running (a rolling update with `maxSurge`), it closes jobs that are
-in fact still running. Progress writes are conditional, so the old pod can no
-longer reopen such a job, but the user still sees it end `FAILED` or `PARTIAL`
+in fact still running. The start, progress, final and recovery writes are all
+conditional on the job's stored status, so neither pod can reopen or overwrite a
+job the other closed, but the user still sees it end `FAILED` or `PARTIAL`
 early. On Kubernetes, set `spec.strategy.type: Recreate` with `replicas: 1`.
 
 #### Verifying it took effect
@@ -224,9 +238,12 @@ area and is never shown a CAPTCHA. It is off until you turn it on and set a key.
 
 1. In Google Cloud, create a project, turn billing on and enable **Places API (New)**.
 2. Create an API key and restrict it to *Places API (New)* (and to your server IP).
-3. Set **both** variables below in the backend's environment (for Docker, in
-   `.env`; both compose files pass them through), never in a committed file. The
-   key alone does not turn the provider on:
+3. Set **both** `ENABLED` and `API_KEY` below in the backend's environment (for
+   Docker, in `.env`; both compose files pass all four variables through), never
+   in a committed file. The key alone does not turn the provider on. Under Docker
+   the compose files always set these four, with the defaults shown, so a
+   `google_places` entry in `config/*.yaml` has no effect there: change them in
+   `.env`.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -244,7 +261,10 @@ or that Google answered with 429 or a 5xx, is not counted.
 An expanding search over many areas spends the cap quickly; raise it once you have
 checked the current price on Google's pricing page. When the cap or a key problem
 stops the provider, an expanding search keeps going with its other providers and
-the job ends `PARTIAL` with the reason.
+the job ends `PARTIAL` with the reason (or `COMPLETED`, still naming the blocked
+provider, if the others reach the requested count). If it stops every provider
+before a single lead is found, as a revoked key does on a Places-only search, the
+job ends `FAILED` with error code `BLOCKED_BY_TARGET`.
 
 Verify: `GET /api/v1/providers` lists `google_places`. Then search with
 `"providers":["google_places"]`.

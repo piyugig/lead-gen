@@ -65,10 +65,14 @@ def extract_socials(html: str) -> dict[str, str]:
         if not href or not href.strip():
             continue
         url = href.strip()
-        parts = urlsplit(url)
+        try:
+            parts = urlsplit(url)
+            hostname = parts.hostname
+        except ValueError:
+            continue  # a malformed href (``http://[your-domain]/``) links nowhere
         if parts.scheme.lower() not in _WEB_SCHEMES:
             continue  # skip mailto:, tel:, javascript:, etc.
-        host = (parts.hostname or "").lower().removeprefix("www.")
+        host = (hostname or "").lower().removeprefix("www.")
         if not host:
             continue  # a relative link -> this site's own page, not a social profile
         platform = _platform_for(host)

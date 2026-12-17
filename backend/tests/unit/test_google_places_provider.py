@@ -13,6 +13,7 @@ from datetime import date
 from functools import partial
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -197,8 +198,9 @@ class TestClient:
     )
     async def test_statuses_map_to_typed_errors(self, status: int, error: type[Exception]) -> None:
         body = {"error": {"code": status, "message": "nope", "status": "X"}}
-        with pytest.raises(error, match="nope"):
+        with pytest.raises(error) as caught:
             await _client(_FakeHttp((status, body))).search("q", page_size=20)
+        assert "nope" not in str(caught.value)  # Google's text is logged, not shown
 
     async def test_an_invalid_key_sent_as_400_is_still_a_key_wall(self) -> None:
         # What Google really answers for a bad key (verified against the live API).
@@ -216,8 +218,9 @@ class TestClient:
                 ],
             }
         }
-        with pytest.raises(BlockedByTargetError, match="API key not valid"):
+        with pytest.raises(BlockedByTargetError, match="refused the API key") as caught:
             await _client(_FakeHttp((400, body))).search("q", page_size=20)
+        assert caught.value.details["key_problem"] == ["API_KEY_INVALID"]
 
     async def test_a_bad_request_is_not_retryable(self) -> None:
         body = {"error": {"code": 400, "message": "bad", "status": "INVALID_ARGUMENT"}}
@@ -317,7 +320,9 @@ class _DownHttp(_FakeHttp):
         self, url: str, body: object, *, headers: dict[str, str] | None = None
     ) -> HttpResponse:
         self.requests.append((url, body, dict(headers or {})))
-        raise WebsiteUnreachableError("Could not reach places.test.")
+        raise WebsiteUnreachableError(
+            "Could not reach places.test.", cause=httpx.ConnectError("DNS lookup failed")
+        )
 
 
 class TestBudgetChargesOnlyAnsweredRequests:
@@ -353,12 +358,13 @@ class TestBudgetChargesOnlyAnsweredRequests:
     def test_a_refund_never_goes_below_zero_or_crosses_a_day(self) -> None:
         today = [date(2026, 12, 16)]
         budget = DailyRequestBudget(5, today=lambda: today[0])
-        budget.refund()
+        budget.refund(today[0])
         assert budget.used == 0
-        budget.take()
+        yesterday = budget.take()
         today[0] = date(2026, 12, 17)
-        budget.refund()  # yesterday's request does not credit today
-        assert budget.used == 0
+        budget.take()
+        budget.refund(yesterday)  # yesterday's request does not credit today
+        assert budget.used == 1
 
 
 class TestApiKeyHygiene:

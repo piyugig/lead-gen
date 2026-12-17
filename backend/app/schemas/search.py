@@ -194,13 +194,29 @@ class SearchResultsResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     job_id: str
+    # Leads in this response. Equal to `total` unless `limit`/`offset` were given.
     count: int
+    # Leads the job has in all.
+    total: int
+    offset: int
+    limit: int | None
     leads: list[LeadResponse]
 
     @classmethod
-    def from_domain(cls, job_id: str, leads: Sequence[Lead]) -> SearchResultsResponse:
+    def from_domain(
+        cls,
+        job_id: str,
+        leads: Sequence[Lead],
+        *,
+        total: int | None = None,
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> SearchResultsResponse:
         return cls(
             job_id=job_id,
             count=len(leads),
+            total=len(leads) if total is None else total,
+            offset=offset,
+            limit=limit,
             leads=[LeadResponse.from_domain(lead) for lead in leads],
         )

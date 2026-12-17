@@ -56,6 +56,56 @@ _UNREADABLE_CODINGS = frozenset({"br", "zstd", "compress", "x-compress"})
 # needs no more raw bytes than the text it inflates to, give or take framing.
 _RAW_SLACK_BYTES = 64 * 1024
 
+# Charsets a response may be decoded with: the WHATWG Encoding Standard's set
+# (what a browser would honour), as Python codec names. Anything else -- utf-7,
+# punycode, idna, the codec-only ``rot13``/``base64`` -- is decoded as utf-8:
+# punycode is quadratic (tens of seconds for half a megabyte), and utf-7 decodes
+# to lone surrogates that crash the stdlib's robots.txt parser downstream.
+_WHATWG_CHARSETS = frozenset(
+    codecs.lookup(label).name
+    for label in (
+        "utf-8", "utf-16-le", "utf-16-be", "utf-16", "ascii", "latin-1",
+        "ibm866", "iso-8859-2", "iso-8859-3", "iso-8859-4", "iso-8859-5", "iso-8859-6",
+        "iso-8859-7", "iso-8859-8", "iso-8859-9", "iso-8859-10", "iso-8859-13",
+        "iso-8859-14", "iso-8859-15", "iso-8859-16", "koi8-r", "koi8-u", "mac-roman",
+        "mac-cyrillic", "cp874", "cp1250", "cp1251", "cp1252", "cp1253", "cp1254",
+        "cp1255", "cp1256", "cp1257", "cp1258", "gbk", "gb2312", "gb18030", "big5",
+        "euc-jp", "iso-2022-jp", "shift_jis", "euc-kr",
+    )
+)  # fmt: skip
+
+# The whole-request deadline (`_TOTAL_TIMEOUT_FACTOR`) restarts on every redirect
+# hop, so a slow http->https->www chain cannot starve the page itself; a chain
+# of any length is still held to this many hop budgets in all.
+_DEADLINE_HOPS = 3
+
+# Failures that repeat on every attempt, so they are not retried: a redirect
+# loop, a corrupt compressed body, a scheme httpx cannot fetch, a malformed URL or
+# redirect target (ValueError covers UnicodeError from IDNA, such as a DNS label
+# over 63 characters).
+_PERMANENT_FAILURES: tuple[type[Exception], ...] = (
+    httpx.TooManyRedirects,
+    httpx.DecodingError,
+    httpx.UnsupportedProtocol,
+    httpx.InvalidURL,
+    ValueError,
+)
+
+# Every failure that means "the site could not be read": the permanent ones
+# above, plus DNS, connection, timeout and TLS errors (an `ssl.SSLError` raised
+# while the body streams is a bare OSError, not an httpx error).
+_FETCH_FAILURES: tuple[type[Exception], ...] = (
+    *_PERMANENT_FAILURES,
+    httpx.RequestError,
+    TimeoutError,
+    OSError,
+)
+
+# httpx builds the next request from any Location header, even when it is not
+# following redirects, and reports an unparsable one as a RemoteProtocolError --
+# which otherwise means a transient protocol failure. Told apart by its message.
+_BAD_LOCATION_PREFIX = "Invalid URL in location header"
+
 # Happy Eyeballs (RFC 8305): the next address is dialled this long after the
 # previous one if it has not connected yet, so one dead address family (a
 # broken IPv6 route) costs a quarter of a second, not a whole connect timeout.
@@ -94,6 +144,7 @@ class HttpxClient(HttpClientPort):
         max_body_bytes: int | None = None,
         block_private_networks: bool = False,
         total_timeout_factor: float | None = None,
+        allow_environment_proxies: bool = False,
     ) -> None:
         # The most body bytes read per response; the rest is never downloaded, so
         # a "website" that is really a 300 MB video cannot exhaust memory. None
@@ -113,10 +164,11 @@ class HttpxClient(HttpClientPort):
         )
         headers = {"User-Agent": user_agent}
         if max_body_bytes is not None:
-            # Ask for an uncompressed body: the size cap must bound what is held in
-            # memory, and one compressed chunk can inflate ~1000x. A server that
-            # compresses anyway is decompressed under the cap (`_read_body`).
-            headers["Accept-Encoding"] = "identity"
+            # Only the codings `_read_body` can inflate under the size cap (a
+            # compressed "bomb" never grows past it), so httpx's default -- which
+            # adds br/zstd when installed -- is narrowed; compression still saves
+            # most of a page's bandwidth.
+            headers["Accept-Encoding"] = "gzip, deflate"
         mounts: dict[str, httpx.AsyncBaseTransport | None] | None = None
         if transport is None and block_private_networks and proxy_url is None:
             # Direct egress: vet and pin addresses inside the connection layer, so
@@ -125,10 +177,13 @@ class HttpxClient(HttpClientPort):
             # opens to an address that was checked. Behind a proxy the proxy does
             # the resolving, from its own network, and only the URL is vetted.
             transport = _guarded_transport()
-            # A custom transport makes httpx ignore HTTP(S)_PROXY/ALL_PROXY, so a
-            # host that can only reach the internet through one would lose every
-            # fetch. Mount the environment's proxies explicitly instead.
-            mounts = _environment_proxy_mounts()
+            # A custom transport makes httpx ignore HTTP(S)_PROXY/ALL_PROXY. That
+            # is the safe default: behind a proxy only the URL's shape is vetted,
+            # so a public name resolving to an internal address
+            # (``169.254.169.254.nip.io``) would reach it through the proxy. A host
+            # that can only get out through one opts in, and accepts that.
+            if allow_environment_proxies:
+                mounts = _environment_proxy_mounts()
         self._client = httpx.AsyncClient(
             # With the guard on, redirects are followed by hand so every hop is
             # checked; otherwise httpx follows them.
@@ -152,27 +207,8 @@ class HttpxClient(HttpClientPort):
         )
 
     async def get(self, url: str) -> HttpResponse:
-        target = url
         try:
-            async with asyncio.timeout(self._total_timeout_s):
-                for _hop in range(_MAX_REDIRECTS + 1):
-                    async with self._open(target) as response:
-                        location = response.headers.get("location")
-                        if (
-                            self._block_private
-                            and response.status_code in _REDIRECT_STATUSES
-                            and location
-                        ):
-                            target = urljoin(target, location)
-                            continue
-                        final_url = target if self._block_private else str(response.url)
-                        status_code = response.status_code
-                        media_type = _media_type(response)
-                        charset = response.charset_encoding
-                        body = await self._read_body(response) if _is_texty(media_type) else b""
-                        break
-                else:
-                    raise httpx.TooManyRedirects("Too many redirects.")
+            final_url, status_code, media_type, body, charset = await self._fetch(url)
         except _BlockedHostError as exc:
             refused = WebsiteUnreachableError(
                 f"Refusing to fetch {url}: {exc}", details={"url": url}, cause=exc
@@ -188,14 +224,17 @@ class HttpxClient(HttpClientPort):
             # The server will compress the same way next time too.
             unreadable.retryable = False
             raise unreadable from exc
-        except (httpx.RequestError, httpx.InvalidURL, ValueError, TimeoutError) as exc:
-            # DNS, connection, timeout, TLS, too-many-redirects -- and a malformed
-            # URL or redirect target (ValueError covers UnicodeError from IDNA):
-            # the site could not be reached. Retryable, and never an unhandled
-            # error that would lose the lead.
-            raise WebsiteUnreachableError(
+        except _FETCH_FAILURES as exc:
+            # DNS, connection, timeout, TLS (an `ssl.SSLError` mid-body is a bare
+            # OSError, not an httpx error): the site could not be reached. Never
+            # an unhandled error that would lose the lead. Retryable unless the
+            # same request would fail the same way next time.
+            unreachable = WebsiteUnreachableError(
                 f"Could not reach {url}.", details={"url": url}, cause=exc
-            ) from exc
+            )
+            if _is_permanent(exc):
+                unreachable.retryable = False
+            raise unreachable from exc
 
         return HttpResponse(
             url=final_url,
@@ -203,6 +242,53 @@ class HttpxClient(HttpClientPort):
             content_type=media_type,
             text=_decode(body, charset),
         )
+
+    async def _fetch(self, url: str) -> tuple[str, int, str, bytes, str | None]:
+        """Follow redirects (by hand with the guard on) and read the final body.
+
+        Returns ``(final_url, status_code, media_type, body, charset)``. Each hop
+        gets its own whole-request deadline, within `_DEADLINE_HOPS` of them in
+        all. If the deadline cuts an HTML body short, the part already read is
+        returned: contact details in the first part of a page still count.
+        """
+        loop = asyncio.get_running_loop()
+        hop_budget = self._total_timeout_s
+        overall = None if hop_budget is None else loop.time() + hop_budget * _DEADLINE_HOPS
+        target = url
+        for _hop in range(_MAX_REDIRECTS + 1):
+            hop_deadline = None
+            if hop_budget is not None and overall is not None:
+                hop_deadline = min(overall, loop.time() + hop_budget)
+            partial: list[bytes] = []
+            reading_html = False
+            try:
+                async with asyncio.timeout_at(hop_deadline), self._open(target) as response:
+                    location = response.headers.get("location")
+                    if (
+                        self._block_private
+                        and response.status_code in _REDIRECT_STATUSES
+                        and location
+                    ):
+                        target = urljoin(target, location)
+                        continue
+                    final_url = target if self._block_private else str(response.url)
+                    status_code = response.status_code
+                    media_type = _media_type(response)
+                    charset = response.charset_encoding
+                    if not _is_texty(media_type):
+                        return final_url, status_code, media_type, b"", charset
+                    reading_html = "html" in media_type
+                    body = await self._read_body(response, partial)
+                    return final_url, status_code, media_type, body, charset
+            except TimeoutError:
+                if not (reading_html and partial):
+                    raise
+                logger.debug(
+                    "Response body cut short by the deadline; keeping what was read.",
+                    extra={"url": target},
+                )
+                return final_url, status_code, media_type, self._joined(partial), charset
+        raise httpx.TooManyRedirects("Too many redirects.")
 
     async def post_json(
         self, url: str, body: object, *, headers: dict[str, str] | None = None
@@ -217,7 +303,7 @@ class HttpxClient(HttpClientPort):
                 response = await self._client.post(
                     url, json=body, headers=headers, follow_redirects=False
                 )
-        except (httpx.RequestError, httpx.InvalidURL, ValueError, TimeoutError) as exc:
+        except (httpx.RequestError, httpx.InvalidURL, ValueError, TimeoutError, OSError) as exc:
             raise WebsiteUnreachableError(
                 f"Could not reach {url}.", details={"url": url}, cause=exc
             ) from exc
@@ -232,8 +318,11 @@ class HttpxClient(HttpClientPort):
         """Open a streamed GET, pinned to a vetted address when the guard is on."""
         return _StreamOpener(self, target)
 
-    async def _read_body(self, response: httpx.Response) -> bytes:
+    async def _read_body(self, response: httpx.Response, chunks: list[bytes]) -> bytes:
         """Read the body, stopping at `max_body_bytes` (the rest is never fetched).
+
+        Each decoded chunk is also appended to `chunks` as it arrives, so a caller
+        whose deadline interrupts the read still has the part already read.
 
         With a cap, the raw bytes are read and any gzip/deflate is inflated here
         with an output limit, so a compressed "bomb" can never expand past the cap
@@ -246,11 +335,12 @@ class HttpxClient(HttpClientPort):
         """
         cap = self._max_body_bytes
         if cap is None:
-            return await response.aread()
+            async for chunk in response.aiter_bytes():
+                chunks.append(chunk)
+            return b"".join(chunks)
         codings = _content_codings(response.headers.get("content-encoding", ""))
         inflater = _InflaterChain(codings) if codings else None
         raw_limit = cap + _RAW_SLACK_BYTES
-        chunks: list[bytes] = []
         size = raw_size = 0
         async for raw in response.aiter_raw():
             raw_size += len(raw)
@@ -265,10 +355,22 @@ class HttpxClient(HttpClientPort):
                 break
             if inflater is not None and inflater.eof:
                 break  # trailing bytes after the compressed stream are junk
-        return b"".join(chunks)[:cap]
+        return self._joined(chunks)
+
+    def _joined(self, chunks: list[bytes]) -> bytes:
+        """The chunks read so far, cut at the size cap."""
+        body = b"".join(chunks)
+        return body if self._max_body_bytes is None else body[: self._max_body_bytes]
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+def _is_permanent(exc: BaseException) -> bool:
+    """Whether retrying the same fetch is certain to fail the same way."""
+    if isinstance(exc, _PERMANENT_FAILURES):
+        return True
+    return isinstance(exc, httpx.RemoteProtocolError) and str(exc).startswith(_BAD_LOCATION_PREFIX)
 
 
 def _media_type(response: httpx.Response) -> str:
@@ -319,18 +421,19 @@ class _StreamOpener:
 
 
 def _known_encoding(charset: str | None) -> str:
-    """The response charset if Python knows it as a text encoding, else utf-8.
+    """The response charset if it is a WHATWG web encoding, else utf-8.
 
-    Unknown names (``utf8mb4``) and codecs that are not text encodings at all
-    (``base64``, ``rot13``, ``zlib`` -- all `codecs.lookup` would accept) fall back.
+    Unknown names (``utf8mb4``), codecs that are not text encodings at all
+    (``base64``, ``rot13``, ``zlib`` -- all `codecs.lookup` would accept) and text
+    codecs no browser honours (``utf-7``, ``punycode``) fall back.
     """
     if charset:
         try:
-            info = codecs.lookup(charset)
+            name = codecs.lookup(charset).name
         except LookupError:
             return "utf-8"
-        if getattr(info, "_is_text_encoding", True):
-            return info.name
+        if name in _WHATWG_CHARSETS:
+            return name
     return "utf-8"
 
 
@@ -363,7 +466,13 @@ def _content_codings(header: str) -> list[str]:
 
 
 class _BoundedInflater:
-    """Inflates gzip/deflate incrementally, never producing more than asked for."""
+    """Inflates gzip/deflate incrementally, never producing more than asked for.
+
+    Input that could not be inflated within the limit (zlib's
+    ``unconsumed_tail``) is kept and fed first next time, so a layer cut short
+    by the limit loses nothing -- which matters when layers are stacked and an
+    outer one is cut short while the cap is still far off.
+    """
 
     # A zlib header is two bytes; fewer cannot tell zlib from raw deflate.
     _ZLIB_HEADER_BYTES = 2
@@ -375,6 +484,8 @@ class _BoundedInflater:
             zlib.MAX_WBITS | 16 if encoding != "deflate" else zlib.MAX_WBITS
         )
         self._started = False
+        # Input not inflated yet: a header too short to classify, or the tail
+        # left over when the output limit was reached.
         self._pending = b""
 
     @property
@@ -382,17 +493,24 @@ class _BoundedInflater:
         """Whether the compressed stream has ended (anything after it is ignored)."""
         return self._decompressor.eof
 
+    @property
+    def backlog(self) -> int:
+        """Bytes of input held back, waiting to be inflated."""
+        return 0 if self._decompressor.eof else len(self._pending)
+
     def feed(self, data: bytes, limit: int) -> bytes:
-        """Inflate `data`, returning at most `limit` bytes (the rest is dropped)."""
-        if limit <= 0 or self._decompressor.eof:
+        """Inflate `data`, returning at most `limit` bytes (the rest is kept)."""
+        if self._decompressor.eof:
             return b""
-        if not self._started:
+        data, self._pending = self._pending + data, b""
+        if limit <= 0:
+            self._pending = data
+            return b""
+        if not self._started and self._raw_fallback and len(data) < self._ZLIB_HEADER_BYTES:
             # Hold input until the zlib-or-raw decision can be made: a 1-byte
             # first chunk decodes as nothing, and would lock in the wrong format.
-            data, self._pending = self._pending + data, b""
-            if self._raw_fallback and len(data) < self._ZLIB_HEADER_BYTES:
-                self._pending = data
-                return b""
+            self._pending = data
+            return b""
         try:
             out = self._decompressor.decompress(data, limit)
         except zlib.error as exc:
@@ -402,6 +520,7 @@ class _BoundedInflater:
                 return self.feed(data, limit)
             raise httpx.DecodingError(f"Could not decompress the body: {exc}") from exc
         self._started = True
+        self._pending = self._decompressor.unconsumed_tail
         return out
 
 
@@ -416,9 +535,25 @@ class _InflaterChain:
         return self._layers[0].eof
 
     def feed(self, data: bytes, limit: int) -> bytes:
-        for layer in self._layers:
-            data = layer.feed(data, limit)
-        return data
+        """Push `data` through every layer, draining held-back input up to `limit`."""
+        out: list[bytes] = []
+        produced = 0
+        while True:
+            backlog = self._backlog()
+            chunk = data
+            for layer in self._layers:
+                chunk = layer.feed(chunk, limit - produced)
+            data = b""
+            out.append(chunk)
+            produced += len(chunk)
+            if produced >= limit or self._backlog() == 0:
+                break
+            if not chunk and self._backlog() == backlog:
+                break  # no layer can make progress without more input
+        return b"".join(out)
+
+    def _backlog(self) -> int:
+        return sum(layer.backlog for layer in self._layers)
 
 
 # The NAT64 well-known prefix (RFC 6052): DNS64 networks map every IPv4-only

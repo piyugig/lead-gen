@@ -90,6 +90,24 @@ class TestLinkingAndReading:
         leads = await job_lead_repo.list_for_job("job-1")
         assert [lead.source_ref for lead in leads] == ["ref-1", "ref-2"]
 
+    async def test_a_page_of_a_jobs_leads_keeps_discovery_order(
+        self,
+        job_repo: SqlJobRepository,
+        lead_repo: SqlLeadRepository,
+        job_lead_repo: SqlJobLeadRepository,
+    ) -> None:
+        await job_repo.create(_job("job-1"))
+        for ref in ("ref-1", "ref-2", "ref-3"):
+            lead = await lead_repo.upsert(_lead(ref))
+            assert lead.lead_id is not None
+            await job_lead_repo.link("job-1", lead.lead_id)
+
+        page = await job_lead_repo.list_for_job("job-1", limit=1, offset=1)
+        rest = await job_lead_repo.list_for_job("job-1", offset=1)
+
+        assert [lead.source_ref for lead in page] == ["ref-2"]
+        assert [lead.source_ref for lead in rest] == ["ref-2", "ref-3"]
+
     async def test_linking_is_idempotent(
         self,
         job_repo: SqlJobRepository,

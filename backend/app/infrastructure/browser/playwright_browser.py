@@ -32,7 +32,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from app.common.proxy import ProxyConfig
 from app.core.config import ScrapingSection, Settings
-from app.core.exceptions import BrowserError, OperationTimeoutError
+from app.core.exceptions import AppError, BrowserError, OperationTimeoutError
 from app.core.logging_config import get_logger
 from app.domain.navigation import NavigationPlan, PageSnapshot
 from app.domain.ports.browser import BrowserPort
@@ -157,11 +157,27 @@ class PlaywrightBrowser(BrowserPort):
             raise BrowserError(
                 f"Failed to {action} {url}.", details={"url": url}, cause=exc
             ) from exc
+        except AppError:
+            # Already in the application's vocabulary (raised by our own page code).
+            raise
+        except Exception as exc:
+            # The driver died mid-page (e.g. Chromium OOM-killed): Playwright then
+            # raises a plain Exception ("Connection closed while reading from the
+            # driver"), not its own type. Drop the dead engine so health reports
+            # it and the next fetch relaunches, and keep the error retryable so the
+            # runner's provider isolation handles it.
+            await self._mark_dead()
+            raise BrowserError(
+                "The browser driver stopped responding; it will be restarted.",
+                details={"url": url},
+                cause=exc,
+            ) from exc
         finally:
             if context is not None:
+                # Never raises: on a dead driver it would only mask the real error.
                 try:
                     await context.close()
-                except PlaywrightError:
+                except Exception:
                     logger.debug("Closing a browser context failed.", exc_info=True)
 
     async def _new_context(self, browser: Browser) -> BrowserContext:

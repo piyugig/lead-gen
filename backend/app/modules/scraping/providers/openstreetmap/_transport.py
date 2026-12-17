@@ -75,29 +75,53 @@ async def fetch_json(http_client: HttpClientPort, url: str, *, service: str) -> 
 
 
 class RequestThrottle:
-    """Spaces requests to one upstream at least `min_interval_s` apart, process-wide.
+    """Limits and spaces requests to one upstream, process-wide.
 
     Nominatim's usage policy allows at most one request per second, and Overpass
-    rate-limits by IP. Parallel jobs and an expanding sweep otherwise fire bursts
-    that earn 429s or an IP ban, after which every area comes back empty. Callers
-    hold `slot()` around the request: request *starts* are spaced at least the
-    interval apart. The lock is held only while waiting for the start time, never
-    for the request itself, so one slow response cannot stall every other job.
+    rate-limits by IP (it also counts *concurrent* queries per IP). Parallel jobs
+    and an expanding sweep otherwise fire bursts that earn 429s or an IP ban, after
+    which every area comes back empty. Callers hold `slot()` around the whole
+    request, which does two things:
+
+    * at most `max_concurrent` requests are in flight at once (a semaphore held
+      for the whole request), so slow Overpass queries cannot pile up;
+    * request *starts* are spaced at least `min_interval_s` apart. That lock is
+      held only while waiting for the start time, never for the request itself,
+      so one slow response does not stall the other permitted slot.
     """
 
-    def __init__(self, min_interval_s: float) -> None:
+    def __init__(self, min_interval_s: float, *, max_concurrent: int = 2) -> None:
         self._min_interval_s = min_interval_s
         self._lock = asyncio.Lock()
         self._last_start = -math.inf
+        self._max_concurrent = max_concurrent
+        self._in_flight = asyncio.Semaphore(max_concurrent)
+
+    @property
+    def max_concurrent(self) -> int:
+        return self._max_concurrent
+
+    def configure(self, *, max_concurrent: int) -> None:
+        """Set the concurrency limit from configuration (at container build time).
+
+        A no-op when unchanged; otherwise only call it while no request is in
+        flight, as the container does before any provider runs.
+        """
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent must be at least 1")
+        if max_concurrent != self._max_concurrent:
+            self._max_concurrent = max_concurrent
+            self._in_flight = asyncio.Semaphore(max_concurrent)
 
     @contextlib.asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
-        async with self._lock:
-            wait = self._last_start + self._min_interval_s - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            self._last_start = time.monotonic()
-        yield
+        async with self._in_flight:
+            async with self._lock:
+                wait = self._last_start + self._min_interval_s - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self._last_start = time.monotonic()
+            yield
 
 
 # Shared by every geocoder/client instance in the process (one IP, one budget).

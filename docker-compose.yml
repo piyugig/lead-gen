@@ -42,8 +42,13 @@ services:
       # --- Google Places API provider (DEPLOYMENT.md section 4.4) ---
       # Both are needed: ENABLED registers the provider, the key alone does not.
       # Put the key in .env (git-ignored), never in this file.
+      # Under Docker these lines always set the value, so they win over any
+      # google_places entry in config/*.yaml: change them in .env, not in YAML.
+      # The fallbacks match config/default.yaml.
       LG_GOOGLE_PLACES__ENABLED: "${LG_GOOGLE_PLACES__ENABLED:-false}"
       LG_GOOGLE_PLACES__API_KEY: "${LG_GOOGLE_PLACES__API_KEY:-}"
+      LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY: "${LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY:-31}"
+      LG_GOOGLE_PLACES__MAX_PAGES: "${LG_GOOGLE_PLACES__MAX_PAGES:-3}"
       # --- Where Google scraping runs (Milestone 7) ---
       # 'server' (default) scrapes from this container's own IP -- fine for one
       # user, blocked sooner or later once several share it. 'client' moves the

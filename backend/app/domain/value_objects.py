@@ -61,6 +61,10 @@ _NATIONAL_LENGTHS: dict[str, frozenset[int]] = {
 }
 # E.164 allows at most 15 digits after the "+".
 _E164_MAX_DIGITS = 15
+# Regions whose national numbers are dialled with a trunk "0" that must be
+# dropped after the country code: "+91 (0)141 ...", "+44 (0)20 ...", "+971 (0)4
+# ...". NANP has no trunk prefix, so "1" is deliberately absent.
+_TRUNK_ZERO_REGIONS: tuple[str, ...] = ("91", "44", "971")
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +111,7 @@ class PhoneNumber:
             text = f"+{text[2:]}"
 
         if text.startswith("+"):
-            e164 = f"+{_NON_DIGITS.sub('', text)}"
+            e164 = f"+{_strip_trunk_zero(_NON_DIGITS.sub('', text))}"
         else:
             national = _NON_DIGITS.sub("", text).lstrip("0")
             if not national:
@@ -122,6 +126,22 @@ class PhoneNumber:
 
     def __str__(self) -> str:
         return self.e164
+
+
+def _strip_trunk_zero(digits: str) -> str:
+    """Drop one trunk ``0`` written after a country code that never takes one.
+
+    ``+91 (0)141 234 5678`` is ``9101412345678`` once the punctuation is gone; the
+    ``0`` is the domestic trunk prefix and must not survive into E.164. Only for
+    the regions in `_TRUNK_ZERO_REGIONS`, and only when what remains is a valid
+    national length there, so nothing else is ever rewritten.
+    """
+    for country in _TRUNK_ZERO_REGIONS:
+        if digits.startswith(f"{country}0"):
+            rest = digits[len(country) + 1 :]
+            if len(rest) in _NATIONAL_LENGTHS[country]:
+                return f"{country}{rest}"
+    return digits
 
 
 def _strip_repeated_country_code(national: str, country: str) -> str:
@@ -141,6 +161,14 @@ def _strip_repeated_country_code(national: str, country: str) -> str:
     if lengths is not None:
         if len(national) not in lengths and len(remainder) in lengths:
             return remainder
+        # "91 0141 234 5678": the code, then the trunk 0, then the number.
+        if (
+            country in _TRUNK_ZERO_REGIONS
+            and len(national) not in lengths
+            and remainder.startswith("0")
+            and len(remainder) - 1 in lengths
+        ):
+            return remainder[1:]
         return national
     if len(country) + len(national) > _E164_MAX_DIGITS:
         return remainder

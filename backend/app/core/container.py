@@ -78,6 +78,10 @@ from app.modules.scraping.providers.openstreetmap import (
     OpenStreetMapScraper,
     OverpassClient,
 )
+from app.modules.scraping.providers.openstreetmap._transport import (
+    NOMINATIM_THROTTLE,
+    OVERPASS_THROTTLE,
+)
 from app.modules.scraping.registry import ScraperRegistry
 from app.modules.scraping.runner import SearchRunner
 from app.modules.system.checks import (
@@ -290,6 +294,10 @@ class Container:
         """
         osm = self._settings.openstreetmap
         http = self._osm_http_client()
+        # The throttles are process-wide (one IP, one budget); only their limit is
+        # configuration.
+        for throttle in (NOMINATIM_THROTTLE, OVERPASS_THROTTLE):
+            throttle.configure(max_concurrent=osm.max_concurrent_requests)
         return OpenStreetMapScraper(
             NominatimGeocoder(http, base_url=osm.nominatim_url),
             OverpassClient(http, base_url=osm.overpass_url),
@@ -417,6 +425,7 @@ class Container:
                 max_body_bytes=self._settings.enrichment.max_response_bytes,
                 block_private_networks=self._settings.enrichment.block_private_networks,
                 total_timeout_factor=2.0,
+                allow_environment_proxies=self._settings.enrichment.allow_environment_proxies,
             )
         return self._http_client
 

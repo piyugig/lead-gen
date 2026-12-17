@@ -72,6 +72,16 @@ class WebsiteEnricher(EnricherPort):
                 extra={"website": website, "reason": f"{type(exc).__name__}: {exc}"},
             )
             return lead.enrichment_failed()
+        except Exception:
+            # A bug in parsing one hostile page (a malformed href, an odd charset)
+            # must cost this lead its enrichment, never the lead itself: the
+            # runner treats an escaping exception as fatal for the lead.
+            logger.warning(
+                "Enrichment crashed; keeping the lead unenriched.",
+                extra={"website": website},
+                exc_info=True,
+            )
+            return lead.enrichment_failed()
 
         logger.info(
             "Lead enriched.",
@@ -165,8 +175,10 @@ class WebsiteEnricher(EnricherPort):
 async def _harvest(html: str) -> tuple[list[str], dict[str, str]]:
     """Extract emails and socials from one page in a worker thread.
 
-    Regex/HTML scanning of a large page is CPU-bound and would otherwise block the
-    event loop for seconds -- long enough for health probes and API polls to time out.
+    Parsing a large page is CPU-bound. The thread keeps the event loop free only
+    while the work releases the GIL, which `re` does not -- so the extractors'
+    scans must stay linear in the page size (see `email_extractor`), not merely run
+    off the loop.
     """
 
     def work() -> tuple[list[str], dict[str, str]]:

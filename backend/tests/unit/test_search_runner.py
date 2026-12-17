@@ -112,7 +112,9 @@ class _FakeJobLeadRepo(JobLeadRepositoryPort):
     async def link(self, job_id: str, lead_id: int) -> None:
         self.links.append((job_id, lead_id))
 
-    async def list_for_job(self, job_id: str) -> Sequence[Lead]:
+    async def list_for_job(
+        self, job_id: str, *, limit: int | None = None, offset: int = 0
+    ) -> Sequence[Lead]:
         return []
 
     async def count_for_job(self, job_id: str) -> int:
