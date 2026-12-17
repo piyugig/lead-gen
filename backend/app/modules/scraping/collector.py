@@ -148,7 +148,7 @@ class ResultCollector:
         except InvalidFingerprintError:
             logger.debug(
                 "Skipping an unidentifiable record (no id, phone, or name/address).",
-                extra={"source": business.source.value, "name": business.name},
+                extra={"source": business.source.value, "business_name": business.name},
             )
             return None
 

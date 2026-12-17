@@ -103,3 +103,58 @@ async def test_an_application_error_inside_the_page_does_not_kill_the_browser(
 
     assert browser._browser is not None
     assert browser.health_snapshot()["state"] == "running"
+
+
+class _BrowserThatDropsMidPage(_Browser):
+    """Connected when the page opens, disconnected once navigation fails."""
+
+    def __init__(self, context: _Context) -> None:
+        super().__init__(context)
+        self.connected = True
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+
+class _PageThatDisconnects(_Page):
+    def __init__(self, error: BaseException, owner: _BrowserThatDropsMidPage) -> None:
+        super().__init__(error)
+        self._owner = owner
+
+    async def goto(self, _url: str, **_kwargs: object) -> None:
+        self._owner.connected = False
+        raise self._error
+
+
+async def test_a_bug_in_the_page_code_keeps_chromium_and_is_not_retryable(
+    settings: Settings,
+) -> None:
+    # Round 2 #6: a caller's own error (here a UnicodeEncodeError, as `_signature`
+    # can raise) used to be read as a dead driver and kill Chromium.
+    error = UnicodeEncodeError("ascii", "\u00e9", 0, 1, "ordinal not in range")
+    browser, _ = _browser_with(settings, error)
+
+    with pytest.raises(ParseError) as caught:
+        await browser.fetch("https://maps.example/")
+
+    assert caught.value.retryable is False
+    assert caught.value.__cause__ is error
+    assert browser._browser is not None
+    assert browser.health_snapshot()["state"] == "running"
+
+
+async def test_any_error_from_a_disconnected_browser_marks_it_dead(settings: Settings) -> None:
+    # A subclass error normally means our own code, but a browser that reports
+    # itself disconnected is dead whatever was raised.
+    browser = PlaywrightBrowser(settings)
+    context = _Context(_Page(KeyError("unused")))
+    fake = _BrowserThatDropsMidPage(context)
+    context._page = _PageThatDisconnects(KeyError("gone"), fake)
+    browser._browser = fake  # type: ignore[assignment]
+    browser._playwright = _Driver()  # type: ignore[assignment]
+
+    with pytest.raises(BrowserError):
+        await browser.fetch("https://maps.example/")
+
+    assert browser._browser is None
+    assert browser.health_snapshot()["state"] == "crashed"

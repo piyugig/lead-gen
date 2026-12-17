@@ -108,6 +108,12 @@ _NEVER_SENT = (
     httpx.PoolTimeout,
     httpx.UnsupportedProtocol,
     httpx.InvalidURL,
+    # The request could not even be written: h11 refused a header (a newline in
+    # the key), or a non-ASCII key failed to encode (UnicodeEncodeError, a
+    # ValueError). `post_json` only wraps the send itself, so a ValueError there
+    # never comes from reading an answer.
+    httpx.LocalProtocolError,
+    ValueError,
 )
 # A quota unit of "1/d/{project}" (per day) or a limit name like
 # "SearchTextRequestsPerDayPerProject".

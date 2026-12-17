@@ -264,18 +264,24 @@ service and hands you an https address. It works behind a home connection with n
 public IP, and — importantly — it does **not** require exposing any port: the
 tunnel reaches your backend on `127.0.0.1`, exactly where it already listens.
 
-1. Start the backend as usual (`scripts\run.ps1`, or `docker compose up -d`). With
-   Docker, `.env` must first hold a signing secret, `LG_AUTH__MOCK_SECRET=` followed
-   by 32+ random characters (see DEPLOYMENT.md section 2), or compose refuses to start.
+1. Put a signing secret in `.env` (in the project root): `LG_AUTH__MOCK_SECRET=`
+   followed by 32+ random characters (see DEPLOYMENT.md section 2). This holds with
+   or without Docker: compose refuses to start without one, and once auth is on
+   (step 2) the backend itself refuses to start with the secret committed in
+   `config/default.yaml`, including under `scripts\run.ps1`.
 2. **Turn authentication on.** The moment the backend is reachable from the
    internet, an open one means anyone who finds the address can read every lead in
-   it. Set `LG_AUTH__ENABLED=true` and restart. This is a requirement, not advice.
+   it. Set `LG_AUTH__ENABLED=true` and start the backend (`scripts\run.ps1`, or
+   `docker compose up -d`). This is a requirement, not advice.
 3. Run a tunnel pointed at `http://127.0.0.1:8000`. It prints an https address.
 4. On the other computer: install the extension, open the side panel, open
    **Settings**, paste that https address, and press Save.
 5. Chrome asks whether the extension may access that address. Allow it — the
    extension is asking for that one address and nothing else.
-6. Sign in with a token minted by `scripts\mint_dev_token.py`.
+6. Sign in with a token minted by `scripts\mint_dev_token.py --email you@example.com`.
+   It signs with the secret from `.env`. If the backend runs elsewhere (a
+   container, another machine), pass that backend's secret with
+   `--secret <the LG_AUTH__MOCK_SECRET value>`, or the token will be rejected.
 
 The address a free tunnel gives you usually changes each time you restart it; put
 the new one into Settings again. A permanent address is what a real deployment is

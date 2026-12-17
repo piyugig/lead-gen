@@ -32,7 +32,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from app.common.proxy import ProxyConfig
 from app.core.config import ScrapingSection, Settings
-from app.core.exceptions import AppError, BrowserError, OperationTimeoutError
+from app.core.exceptions import AppError, BrowserError, OperationTimeoutError, ParseError
 from app.core.logging_config import get_logger
 from app.domain.navigation import NavigationPlan, PageSnapshot
 from app.domain.ports.browser import BrowserPort
@@ -55,6 +55,20 @@ _SCROLL_TO_BOTTOM = """
     return element.scrollHeight;
 }
 """
+
+
+def _driver_is_gone(exc: Exception, browser: Browser | None) -> bool:
+    """Whether `exc` means the Playwright driver or Chromium itself has died.
+
+    A browser that reports itself disconnected is dead whatever was raised. While
+    it still reports "connected", a dead driver shows up as Playwright's bare
+    `Exception("Connection closed while reading from the driver")`: exactly
+    `Exception`, never a subclass. A subclass (UnicodeEncodeError, KeyError ...)
+    comes from our own code running inside the page block.
+    """
+    if browser is None or not browser.is_connected():
+        return True
+    return type(exc) is Exception
 
 
 class PlaywrightBrowser(BrowserPort):
@@ -161,6 +175,15 @@ class PlaywrightBrowser(BrowserPort):
             # Already in the application's vocabulary (raised by our own page code).
             raise
         except Exception as exc:
+            if not _driver_is_gone(exc, self._browser):
+                # A bug in the caller's own page code (e.g. a UnicodeEncodeError
+                # while building a signature). Chromium is fine: keep it, and fail
+                # this page without a retry, since the same input fails the same way.
+                raise ParseError(
+                    f"Processing the page failed ({action}) {url}.",
+                    details={"url": url, "error": type(exc).__name__},
+                    cause=exc,
+                ) from exc
             # The driver died mid-page (e.g. Chromium OOM-killed): Playwright then
             # raises a plain Exception ("Connection closed while reading from the
             # driver"), not its own type. Drop the dead engine so health reports

@@ -263,7 +263,10 @@ class TestResultsAndExport:
         assert (first["count"], first["total"], first["limit"]) == (2, 5, 2)
         assert (tail["count"], tail["total"], tail["offset"]) == (1, 5, 4)
 
-    @pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 1001}, {"offset": -1}])
+    @pytest.mark.parametrize(
+        "params",
+        [{"limit": 0}, {"limit": 1001}, {"offset": -1}, {"offset": 2**31}, {"offset": 2**63}],
+    )
     async def test_results_reject_a_bad_page(
         self, client: httpx.AsyncClient, app: FastAPI, params: dict[str, int]
     ) -> None:

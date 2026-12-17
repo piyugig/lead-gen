@@ -65,6 +65,8 @@ router = APIRouter(tags=["search"])
 
 # Largest page `/results` serves when a client asks for one.
 RESULTS_PAGE_MAX = 1000
+# Largest `offset` `/results` accepts. Far beyond any real job.
+RESULTS_OFFSET_MAX = 2**31 - 1
 
 
 @router.post(
@@ -168,7 +170,13 @@ async def get_results(
         le=RESULTS_PAGE_MAX,
         description="Page size. Omit to get every lead (the default the n8n flow relies on).",
     ),
-    offset: int = Query(default=0, ge=0, description="Leads to skip, in discovery order."),
+    offset: int = Query(
+        default=0,
+        ge=0,
+        # SQLite binds OFFSET as a signed 64-bit integer; a larger value is a 500.
+        le=RESULTS_OFFSET_MAX,
+        description="Leads to skip, in discovery order.",
+    ),
 ) -> SearchResultsResponse:
     """Return the leads a job produced, in discovery order.
 

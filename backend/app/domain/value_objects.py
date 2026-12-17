@@ -159,9 +159,10 @@ def _strip_repeated_country_code(national: str, country: str) -> str:
     remainder = national[len(country) :]
     lengths = _NATIONAL_LENGTHS.get(country)
     if lengths is not None:
-        if len(national) not in lengths and len(remainder) in lengths:
-            return remainder
-        # "91 0141 234 5678": the code, then the trunk 0, then the number.
+        # "91 0141 234 5678": the code, then the trunk 0, then the number. Checked
+        # first: in regions with several valid lengths, "0" + number can itself be
+        # a valid length ("971 04 1234567" -> "041234567" is 9 digits), and the
+        # trunk 0 must not survive into E.164.
         if (
             country in _TRUNK_ZERO_REGIONS
             and len(national) not in lengths
@@ -169,6 +170,8 @@ def _strip_repeated_country_code(national: str, country: str) -> str:
             and len(remainder) - 1 in lengths
         ):
             return remainder[1:]
+        if len(national) not in lengths and len(remainder) in lengths:
+            return remainder
         return national
     if len(country) + len(national) > _E164_MAX_DIGITS:
         return remainder

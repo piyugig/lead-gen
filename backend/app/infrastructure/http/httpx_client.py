@@ -55,6 +55,10 @@ _UNREADABLE_CODINGS = frozenset({"br", "zstd", "compress", "x-compress"})
 # Compressed input read past the output cap before giving up: a compressed body
 # needs no more raw bytes than the text it inflates to, give or take framing.
 _RAW_SLACK_BYTES = 64 * 1024
+# Stacked codings undone at most: one is normal, two (``gzip, gzip`` from a
+# proxy that compresses again) is seen in the wild, three or more is only ever a
+# bomb -- each extra layer multiplies how much inflating a small body costs.
+_MAX_CODINGS = 2
 
 # Charsets a response may be decoded with: the WHATWG Encoding Standard's set
 # (what a browser would honour), as Python codec names. Anything else -- utf-7,
@@ -71,6 +75,12 @@ _WHATWG_CHARSETS = frozenset(
         "mac-cyrillic", "cp874", "cp1250", "cp1251", "cp1252", "cp1253", "cp1254",
         "cp1255", "cp1256", "cp1257", "cp1258", "gbk", "gb2312", "gb18030", "big5",
         "euc-jp", "iso-2022-jp", "shift_jis", "euc-kr",
+        # Supersets the WHATWG decoders actually use for the labels above (a
+        # browser decodes "Shift_JIS" as Windows-31J, "Big5" as Big5-HKSCS,
+        # "EUC-KR" as windows-949), named directly by many Japanese, Hong Kong,
+        # Korean and Taiwanese sites: ``windows-31j``/``ms932``/``cp932``,
+        # ``big5-hkscs``, ``cp949``/``uhc`` and ``cp950``/``ms950``.
+        "cp932", "big5hkscs", "cp949", "cp950",
     )
 )  # fmt: skip
 
@@ -281,7 +291,9 @@ class HttpxClient(HttpClientPort):
                     body = await self._read_body(response, partial)
                     return final_url, status_code, media_type, body, charset
             except TimeoutError:
-                if not (reading_html and partial):
+                # `any`, not a non-empty list: a chunk that inflated to nothing
+                # (only the gzip header arrived) is no page at all.
+                if not (reading_html and any(partial)):
                     raise
                 logger.debug(
                     "Response body cut short by the deadline; keeping what was read.",
@@ -339,8 +351,11 @@ class HttpxClient(HttpClientPort):
                 chunks.append(chunk)
             return b"".join(chunks)
         codings = _content_codings(response.headers.get("content-encoding", ""))
-        inflater = _InflaterChain(codings) if codings else None
         raw_limit = cap + _RAW_SLACK_BYTES
+        # Every layer's output is charged to one budget: the body itself (up to
+        # the cap) plus the intermediate streams, which -- like the raw input --
+        # need no more bytes than the text they inflate to, give or take framing.
+        inflater = _InflaterChain(codings, budget=cap + raw_limit) if codings else None
         size = raw_size = 0
         async for raw in response.aiter_raw():
             raw_size += len(raw)
@@ -454,6 +469,7 @@ def _content_codings(header: str) -> list[str]:
 
     ``gzip, identity`` is gzip; ``identity``, an empty header and non-codings real
     servers send (``none``, ``utf-8``, ``binary``) are no compression at all.
+    More than `_MAX_CODINGS` stacked compressions is refused as unreadable.
     """
     codings: list[str] = []
     for token in header.split(","):
@@ -462,6 +478,8 @@ def _content_codings(header: str) -> list[str]:
             codings.append(coding)
         elif coding in _UNREADABLE_CODINGS:
             raise _UnreadableEncodingError(f"unsupported content-encoding {coding!r}")
+    if len(codings) > _MAX_CODINGS:
+        raise _UnreadableEncodingError(f"{len(codings)} stacked content-encodings")
     return codings
 
 
@@ -525,10 +543,19 @@ class _BoundedInflater:
 
 
 class _InflaterChain:
-    """Undoes a list of content codings (``gzip, deflate``) in reverse order."""
+    """Undoes a list of content codings (``gzip, deflate``) in reverse order.
 
-    def __init__(self, codings: Sequence[str]) -> None:
+    The bytes every layer produces -- the intermediate streams as well as the
+    body -- are charged to one per-response `budget`; going over it raises
+    `httpx.DecodingError`. Without it an outer layer could inflate a few KB into
+    gigabytes of padding that the inner layer turns into nothing, which never
+    reaches the body cap but blocks the event loop for seconds.
+    """
+
+    def __init__(self, codings: Sequence[str], *, budget: int) -> None:
         self._layers = [_BoundedInflater(coding) for coding in reversed(codings)]
+        self._budget = budget
+        self._inflated = 0
 
     @property
     def eof(self) -> bool:
@@ -541,8 +568,19 @@ class _InflaterChain:
         while True:
             backlog = self._backlog()
             chunk = data
-            for layer in self._layers:
-                chunk = layer.feed(chunk, limit - produced)
+            for index, layer in enumerate(self._layers):
+                # No layer produces more than the caller still wants. Past that,
+                # the body layer stops at the budget, and an intermediate one at
+                # one byte over it -- which is how "over" is told from "exactly at".
+                remaining = self._budget - self._inflated
+                if index < len(self._layers) - 1:
+                    remaining += 1
+                chunk = layer.feed(chunk, min(limit - produced, remaining))
+                self._inflated += len(chunk)
+                if self._inflated > self._budget:
+                    raise httpx.DecodingError(
+                        "Compressed body inflates past the size budget across its layers."
+                    )
             data = b""
             out.append(chunk)
             produced += len(chunk)

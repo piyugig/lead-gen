@@ -88,6 +88,10 @@ class TestOnlyUnsentRequestsAreRefunded:
             httpx.ConnectTimeout("connect timed out", request=_REQUEST),
             httpx.ProxyError("proxy refused", request=_REQUEST),
             httpx.PoolTimeout("pool exhausted", request=_REQUEST),
+            # Round 2 #9: a bad character in the key fails before anything is sent.
+            UnicodeEncodeError("ascii", "k\u00e9y", 1, 2, "ordinal not in range(128)"),
+            httpx.LocalProtocolError("Illegal header value b'k\\ney'"),
+            ValueError("bad header"),
         ],
     )
     async def test_a_request_that_never_left_is_refunded(self, cause: BaseException) -> None:

@@ -292,7 +292,9 @@ class TestStackedEncodings:
     """N12: an outer layer cut short by the limit keeps and re-feeds its tail."""
 
     async def test_a_gzip_inside_gzip_page_is_read_in_full(self) -> None:
-        inner = _gzip_with_padding(b"<p>hi@shop.com</p>", empty_blocks=60_000)  # ~300 KB
+        # ~200 KB: more than the whole cap, but within the round-2 inflate budget
+        # shared by all layers (cap + cap + raw slack = 264 KB).
+        inner = _gzip_with_padding(b"<p>hi@shop.com</p>", empty_blocks=40_000)
         assert len(inner) > 100_000  # more than the whole cap
         outer = gzip.compress(inner)  # a few hundred bytes: one raw chunk
 

@@ -303,12 +303,14 @@ class CaptchaDetectedError(ScraperError):
     """The target served a CAPTCHA or bot-verification interstitial.
 
     Not retryable: hammering the same request will only deepen the block. The
-    job is finalised as PARTIAL and whatever was already scraped is kept.
+    job is finalised as PARTIAL when leads were already delivered (they are
+    kept), or FAILED with this code when the wall came before any lead. The
+    default message therefore says nothing about results: the runner adds that.
     """
 
     code = ErrorCode.CAPTCHA_DETECTED
     http_status = 503
-    default_message = "The target site presented a CAPTCHA. Partial results were kept."
+    default_message = "The target site presented a CAPTCHA."
     retryable = False
 
 

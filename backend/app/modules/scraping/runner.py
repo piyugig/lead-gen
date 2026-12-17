@@ -39,7 +39,7 @@ import asyncio
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -139,6 +139,12 @@ class _SweepStats:
     # The wall error behind each `blocked` entry, for the job's error_code when a
     # sweep is walled before it delivers anything.
     walls: dict[SourceType, AppError] = field(default_factory=dict)
+    # Non-wall provider errors, in the order they happened, so a sweep that never
+    # got through anywhere fails with the same code a single-area search would.
+    errors: list[AppError] = field(default_factory=list)
+    # Whether any provider got through in any area (leads, or a clean "nothing
+    # here"). A sweep that was never covered anywhere is a failure, not a PARTIAL.
+    covered: bool = False
 
 
 class _Counter:
@@ -257,6 +263,9 @@ class SearchRunner:
         The count is the larger of the stored progress and the leads actually linked
         to the job: progress is flushed on a timer, so leads saved after the last
         tick would otherwise be listed by `/results` but missing from the count.
+
+        Returns how many jobs this call actually closed; one another process closed
+        or finished in the meantime is left as is and not counted.
         """
         try:
             stale = await self._job_repository.list_unfinished()
@@ -265,17 +274,23 @@ class SearchRunner:
             return 0
         now = self._clock()
         message = "Interrupted by a service restart."
+        closed = 0
         for job in stale:
             # The job id goes through the correlation context, not `extra`: the
             # logging filter stamps `job_id` on every record and would overwrite it.
             with job_context(job.job_id):
-                await self._close_interrupted(job, now, message)
-        if stale:
-            logger.warning("Closed jobs interrupted by a restart.", extra={"count": len(stale)})
-        return len(stale)
+                if await self._close_interrupted(job, now, message):
+                    closed += 1
+        if closed:
+            logger.warning("Closed jobs interrupted by a restart.", extra={"count": closed})
+        return closed
 
-    async def _close_interrupted(self, job: SearchJob, now: datetime, message: str) -> None:
-        """Close one job a previous process left unfinished, unless it moved on since."""
+    async def _close_interrupted(self, job: SearchJob, now: datetime, message: str) -> bool:
+        """Close one job a previous process left unfinished, unless it moved on since.
+
+        Returns whether this call closed it: False when another process closed or
+        finished the job first, or the write failed.
+        """
         running = job if job.status is JobStatus.RUNNING else job.start(now)
         found = running.leads_found
         try:
@@ -292,9 +307,15 @@ class SearchRunner:
             # Conditional on the status read above: if the old process finished
             # (or started) the job in the meantime, its write stands.
             if not await self._job_repository.transition(final, expected=job.status):
-                logger.warning("An interrupted job changed before it was closed; left as is.")
+                logger.warning(
+                    "An interrupted job was already closed elsewhere; left as is.",
+                    extra={"status": job.status.value},
+                )
+                return False
         except Exception:
             logger.exception("Could not close an interrupted job.")
+            return False
+        return True
 
     async def stop(self) -> None:
         """Stop the dispatcher and cancel every in-flight job. A shutdown hook.
@@ -469,10 +490,15 @@ class SearchRunner:
             # recovery in another process may have closed it meanwhile, and a
             # start must never reopen a closed job.
             if job_id in self._cancelled:
-                await self._job_repository.transition(
+                if await self._job_repository.transition(
                     job.cancel(self._clock()), expected=JobStatus.PENDING
-                )
-                logger.info("Job cancelled before it started.")
+                ):
+                    logger.info("Job cancelled before it started.")
+                else:
+                    logger.warning(
+                        "A job cancelled before it started was already closed elsewhere; "
+                        "left as is."
+                    )
                 return
             job = job.start(self._clock())
             if not await self._job_repository.transition(job, expected=JobStatus.PENDING):
@@ -531,12 +557,16 @@ class SearchRunner:
         except _FAIL_WHEN_EMPTY as exc:
             # Reaching here means no provider delivered anything (a provider that
             # did would have raised `_ProvidersPartlyFailed`), so there is nothing
-            # to keep: a revoked key or a wall on the first page is a failure.
+            # to keep: a revoked key or a wall on the first page is a failure. The
+            # message is the runner's own: the wall's default text describes the
+            # PARTIAL case and must not claim results were kept.
             logger.warning(
                 "Scrape was blocked before any lead; failing.", extra={"reason": exc.code.value}
             )
             return _RunResult(
-                JobStatus.FAILED, error_code=exc.code.value, error_message=exc.message
+                JobStatus.FAILED,
+                error_code=exc.code.value,
+                error_message=f"The search was blocked before any lead was found: {exc.message}",
             )
         except ClientScrapeUnavailableError as exc:
             # "We stopped early, keep what we have". A client that
@@ -770,7 +800,9 @@ class SearchRunner:
         A met target wins over every stop reason but cancellation: whatever ended
         the sweep (no origin to expand from, a wall after the last lead), the user
         got what they asked for. A provider wall is mentioned on every path, so the
-        reason is never lost.
+        reason is never lost. A sweep that found nothing fails the way a
+        single-area search would (`_failed_before_any_lead`), whatever order its
+        providers ran in.
         """
         if stop is _Stop.CANCELLED:
             return _RunResult(JobStatus.CANCELLED)
@@ -781,18 +813,10 @@ class SearchRunner:
                 else None
             )
             return _RunResult(JobStatus.COMPLETED, message=note)
-        if stop is _Stop.BLOCKED and found == 0:
-            # Every provider was walled before anything was delivered: nothing to
-            # keep, so this is a failure, with the first failing wall's own code.
-            wall = next(
-                (exc for exc in stats.walls.values() if isinstance(exc, _FAIL_WHEN_EMPTY)), None
-            )
-            if wall is not None:
-                return _RunResult(
-                    JobStatus.FAILED,
-                    error_code=wall.code.value,
-                    error_message=f"The search was blocked ({_blocked_summary(stats)}).",
-                )
+        if found == 0:
+            failed = _failed_before_any_lead(stop, stats)
+            if failed is not None:
+                return failed
         if stop is _Stop.BLOCKED:
             return _RunResult(
                 JobStatus.PARTIAL,
@@ -856,7 +880,7 @@ class SearchRunner:
         A single-area search (`sweep` None) also isolates providers: one provider's
         error (no results, a failed request, an anti-bot wall) never stops the
         providers after it. If none got through, the error propagates for the
-        caller to map (a real failure if there was one, else `NoResultsError`); if
+        caller to map (the error `_rank_errors` picks, else `NoResultsError`); if
         some did and others failed, `_ProvidersPartlyFailed` says which, so the job
         ends PARTIAL instead of hiding the gap.
 
@@ -912,12 +936,9 @@ class SearchRunner:
             if errors and (delivered or no_results is not None):
                 raise _ProvidersPartlyFailed(errors)
             if errors:
-                # Nothing got through. A wall says more about why than a generic
-                # failure does, whatever order the providers ran in.
-                walls: list[AppError] = [
-                    error for _, error in errors if isinstance(error, _WALL_ERRORS)
-                ]
-                raise (walls or [errors[0][1]])[0]
+                # Nothing got through: raise the most telling error, whatever order
+                # the providers ran in (see `_rank_errors`).
+                raise _rank_errors(error for _, error in errors) or errors[0][1]
             if no_results is not None and not delivered:
                 raise no_results
             return False
@@ -953,6 +974,7 @@ class SearchRunner:
                 if job.job_id in self._cancelled:
                     return True
                 empty = exc  # covered for this provider, just nothing there
+                sweep.covered = True
                 continue
             except AppError as exc:
                 if job.job_id in self._cancelled:
@@ -966,8 +988,10 @@ class SearchRunner:
                     },
                 )
                 failures.append(exc)
+                sweep.errors.append(exc)
                 continue
             succeeded = True
+            sweep.covered = True
             if cancelled is not None:
                 return cancelled
 
@@ -1130,6 +1154,52 @@ class SearchRunner:
             # makes logging raise, so the business name is logged as ``business``.
             logger.debug("Skipping an unbuildable business.", extra={"business": business.name})
             return None
+
+
+def _rank_errors(errors: Iterable[AppError]) -> AppError | None:
+    """The error that best explains a search that got nothing through, or None.
+
+    Order-independent ranking, shared by single-area and expanding searches: a
+    wall that fails an empty job (`_FAIL_WHEN_EMPTY` -- a CAPTCHA, a revoked key)
+    first, then any non-wall failure, and only then a client scrape nobody ran
+    (`ClientScrapeUnavailableError`), which on its own is not a failure.
+    """
+    wall: AppError | None = None
+    failure: AppError | None = None
+    unavailable: AppError | None = None
+    for error in errors:
+        if isinstance(error, _FAIL_WHEN_EMPTY):
+            wall = wall or error
+        elif isinstance(error, ClientScrapeUnavailableError):
+            unavailable = unavailable or error
+        else:
+            failure = failure or error
+    return wall or failure or unavailable
+
+
+def _failed_before_any_lead(stop: _Stop, stats: _SweepStats) -> _RunResult | None:
+    """The FAILED result for a sweep that found nothing, or None to finish otherwise.
+
+    Mirrors a single-area search: when no provider got through in any area, the
+    sweep fails with the error `_rank_errors` picks (a client scrape nobody ran
+    alone stays PARTIAL). When some provider did get through, only a sweep that
+    every provider was walled out of fails -- the existing wall rule.
+    """
+    if not stats.covered:
+        ranked = _rank_errors([*stats.walls.values(), *stats.errors])
+    elif stop is _Stop.BLOCKED:
+        ranked = _rank_errors(stats.walls.values())
+    else:
+        return None
+    if ranked is None or isinstance(ranked, ClientScrapeUnavailableError):
+        return None
+    if isinstance(ranked, _FAIL_WHEN_EMPTY):
+        message = f"The search was blocked before any lead was found ({_blocked_summary(stats)})."
+    else:
+        message = f"The search failed before any lead was found: {ranked.message}"
+        if stats.blocked:
+            message += f" Some providers were blocked ({_blocked_summary(stats)})."
+    return _RunResult(JobStatus.FAILED, error_code=ranked.code.value, error_message=message)
 
 
 def _blocked_summary(stats: _SweepStats) -> str:

@@ -8,8 +8,14 @@ without a secret of its own; this guard covers k8s and a bare uvicorn.
 from __future__ import annotations
 
 import pytest
+import yaml
 
-from app.core.config import SHIPPED_MOCK_SECRET, Settings, get_settings, reset_settings_cache
+from app.core.config import (
+    DEFAULT_CONFIG_FILE,
+    SHIPPED_MOCK_SECRET,
+    get_settings,
+    reset_settings_cache,
+)
 from app.core.exceptions import ConfigurationError
 
 pytestmark = pytest.mark.unit
@@ -19,12 +25,17 @@ def _enable_mock_auth(monkeypatch: pytest.MonkeyPatch, environment: str) -> None
     monkeypatch.setenv("LG_APP__ENVIRONMENT", environment)
     monkeypatch.setenv("LG_AUTH__ENABLED", "true")
     monkeypatch.setenv("LG_AUTH__MODE", "mock")
+    # Pin the secret: a developer's root .env may set its own, which would hide
+    # the shipped value from these tests.
+    monkeypatch.setenv("LG_AUTH__MOCK_SECRET", SHIPPED_MOCK_SECRET)
     reset_settings_cache()
 
 
-def test_the_constant_matches_the_committed_default(settings: Settings) -> None:
+def test_the_constant_matches_the_committed_default() -> None:
+    # Read the file itself: Settings would also pick up a root .env.
+    committed = yaml.safe_load(DEFAULT_CONFIG_FILE.read_text(encoding="utf-8"))
     # If default.yaml's secret changes, the guard must follow it.
-    assert settings.auth.mock_secret == SHIPPED_MOCK_SECRET
+    assert committed["auth"]["mock_secret"] == SHIPPED_MOCK_SECRET
 
 
 @pytest.mark.parametrize("environment", ["production", "development"])
@@ -50,6 +61,7 @@ def test_auth_off_with_the_shipped_secret_starts(monkeypatch: pytest.MonkeyPatch
     # The k8s/server deployment runs with auth off; the default secret is unused there.
     monkeypatch.setenv("LG_APP__ENVIRONMENT", "production")
     monkeypatch.setenv("LG_AUTH__ENABLED", "false")
+    monkeypatch.setenv("LG_AUTH__MOCK_SECRET", SHIPPED_MOCK_SECRET)
     reset_settings_cache()
 
     assert get_settings().auth.mock_secret == SHIPPED_MOCK_SECRET

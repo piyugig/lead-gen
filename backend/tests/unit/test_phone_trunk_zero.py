@@ -21,6 +21,9 @@ pytestmark = pytest.mark.unit
         # Country code + trunk 0 written without a "+".
         ("91 0141 234 5678", "91", "+911412345678"),
         ("44 020 7946 0958", "44", "+442079460958"),
+        # "0" + number is itself a valid length in these regions (round 2, #5).
+        ("971 04 1234567", "971", "+97141234567"),
+        ("44 (0)16977 2345", "44", "+44169772345"),
     ],
 )
 def test_the_trunk_zero_after_the_country_code_is_dropped(

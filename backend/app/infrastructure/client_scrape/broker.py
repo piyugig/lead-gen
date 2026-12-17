@@ -254,7 +254,9 @@ class InMemoryClientScrapeBroker(ClientScrapeBrokerPort):
         Every branch raises an error the job runner already handles for
         server-side providers, which is why a client-executed scrape needed no new
         cases in the job state machine: `NO_RESULTS` finishes the job COMPLETED
-        with what it has, `BLOCKED` finishes PARTIAL, anything else FAILED.
+        with what it has; `BLOCKED` and anything else finish PARTIAL when leads
+        were already delivered (they are kept), and FAILED -- `BLOCKED_BY_TARGET`
+        or the error's own code -- when nothing was.
         """
         if end.outcome is ScrapeOutcome.OK:
             return
