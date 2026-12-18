@@ -240,6 +240,43 @@ class TestResultsAndExport:
 
         assert body["count"] == 2
         assert {lead["source_ref"] for lead in body["leads"]} == {"jd-0", "jd-1"}
+        # No paging asked for: the whole job, as callers like the n8n flow expect.
+        assert body["total"] == 2
+        assert body["offset"] == 0
+        assert body["limit"] is None
+
+    async def test_results_can_be_paged(self, client: httpx.AsyncClient, app: FastAPI) -> None:
+        _register_fake(app, count=5)
+        job_id = (await client.post("/api/v1/search", json=_BODY)).json()["job_id"]
+        await _poll(client, job_id)
+        url = f"/api/v1/search/{job_id}/results"
+
+        everything = (await client.get(url)).json()
+        first = (await client.get(url, params={"limit": 2})).json()
+        second = (await client.get(url, params={"limit": 2, "offset": 2})).json()
+        tail = (await client.get(url, params={"offset": 4})).json()
+
+        order = [lead["source_ref"] for lead in everything["leads"]]
+        assert [lead["source_ref"] for lead in first["leads"]] == order[:2]
+        assert [lead["source_ref"] for lead in second["leads"]] == order[2:4]
+        assert [lead["source_ref"] for lead in tail["leads"]] == order[4:]
+        assert (first["count"], first["total"], first["limit"]) == (2, 5, 2)
+        assert (tail["count"], tail["total"], tail["offset"]) == (1, 5, 4)
+
+    @pytest.mark.parametrize(
+        "params",
+        [{"limit": 0}, {"limit": 1001}, {"offset": -1}, {"offset": 2**31}, {"offset": 2**63}],
+    )
+    async def test_results_reject_a_bad_page(
+        self, client: httpx.AsyncClient, app: FastAPI, params: dict[str, int]
+    ) -> None:
+        _register_fake(app, count=1)
+        job_id = (await client.post("/api/v1/search", json=_BODY)).json()["job_id"]
+        await _poll(client, job_id)
+
+        response = await client.get(f"/api/v1/search/{job_id}/results", params=params)
+
+        assert response.status_code == 422
 
     async def test_export_returns_an_xlsx_download(
         self, client: httpx.AsyncClient, app: FastAPI

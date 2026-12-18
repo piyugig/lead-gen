@@ -59,3 +59,19 @@ async def get_health(health_service: HealthServiceDep, response: Response) -> He
     response.headers["Cache-Control"] = "no-store"
 
     return HealthResponse.from_domain(health)
+
+
+@router.get(
+    "/health/live",
+    summary="Liveness probe",
+    description=(
+        "Answers 200 as long as the process and its event loop are responsive. It "
+        "touches no database or browser, so a busy SQLite or a crashed Chromium "
+        "never gets a working process restarted. Point container liveness probes "
+        "here and readiness probes at /health."
+    ),
+)
+async def get_liveness(response: Response) -> dict[str, str]:
+    """Report that the process is alive (no component checks)."""
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": "alive"}

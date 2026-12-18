@@ -230,10 +230,11 @@ class InMemoryClientScrapeBroker(ClientScrapeBrokerPort):
     def _unavailable(self, entry: _OpenTask) -> ClientScrapeUnavailableError:
         """The error for a client that never arrived, or stopped answering."""
         if entry.claimed:
+            # No word on leads already sent: the job's state says whether any were
+            # kept (PARTIAL), and this message also lands in FAILED results.
             message = (
                 "The browser running this search stopped responding "
-                f"(no activity for {self._idle_timeout_s:.0f}s). "
-                "The leads it had already sent were kept."
+                f"(no activity for {self._idle_timeout_s:.0f}s)."
             )
             reason = "idle"
         else:
@@ -254,7 +255,9 @@ class InMemoryClientScrapeBroker(ClientScrapeBrokerPort):
         Every branch raises an error the job runner already handles for
         server-side providers, which is why a client-executed scrape needed no new
         cases in the job state machine: `NO_RESULTS` finishes the job COMPLETED
-        with what it has, `BLOCKED` finishes PARTIAL, anything else FAILED.
+        with what it has; `BLOCKED` and anything else finish PARTIAL when leads
+        were already delivered (they are kept), and FAILED -- `BLOCKED_BY_TARGET`
+        or the error's own code -- when nothing was.
         """
         if end.outcome is ScrapeOutcome.OK:
             return

@@ -49,9 +49,13 @@ def find_contact_links(
         href = anchor.attributes.get("href")
         if not href or not href.strip():
             continue
-        absolute = urljoin(base_url, href.strip())
-        parts = urlsplit(absolute)
-        if parts.scheme not in _WEB_SCHEMES or not _same_site(base_host, parts.hostname or ""):
+        try:
+            absolute = urljoin(base_url, href.strip())
+            parts = urlsplit(absolute)
+            link_host = parts.hostname or ""
+        except ValueError:
+            continue  # a malformed href (``http://[your-domain]/``) links nowhere
+        if parts.scheme not in _WEB_SCHEMES or not _same_site(base_host, link_host):
             continue
         anchor_text: str = anchor.text(strip=True) or ""
         if not _matches(f"{parts.path} {anchor_text}".lower(), lowered_keywords):

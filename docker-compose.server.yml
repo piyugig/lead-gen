@@ -55,6 +55,17 @@ services:
       LG_JOBS__MAX_CONCURRENT_JOBS: "3"
       LG_JOBS__MAX_CONCURRENT_JOBS_PER_OWNER: "3"
 
+      # --- Google Places API provider (DEPLOYMENT.md section 4.4) ---
+      # Both are needed: ENABLED registers the provider, the key alone does not.
+      # Put the key in .env (git-ignored), never in this file.
+      # Under Docker these lines always set the value, so they win over any
+      # google_places entry in config/*.yaml: change them in .env, not in YAML.
+      # The fallbacks match config/default.yaml.
+      LG_GOOGLE_PLACES__ENABLED: "${LG_GOOGLE_PLACES__ENABLED:-false}"
+      LG_GOOGLE_PLACES__API_KEY: "${LG_GOOGLE_PLACES__API_KEY:-}"
+      LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY: "${LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY:-31}"
+      LG_GOOGLE_PLACES__MAX_PAGES: "${LG_GOOGLE_PLACES__MAX_PAGES:-3}"
+
       # Chromium needs --no-sandbox inside a container. A list env var REPLACES
       # the YAML value wholesale, so the default stealth flags are repeated here
       # plus that one. Only the opt-in Google Maps provider uses the browser;

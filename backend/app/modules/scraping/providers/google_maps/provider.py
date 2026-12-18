@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import replace
 
 from app.common.retry import RetryPolicy
@@ -97,6 +99,8 @@ class GoogleMapsScraper(ScraperPort):
         retry_policy: RetryPolicy,
         detail_fetch_enabled: bool = False,
         detail_fetch_max: int = 60,
+        detail_fetch_budget_s: float = 90.0,
+        monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter_source: Callable[[], float] = _default_jitter,
     ) -> None:
@@ -108,6 +112,12 @@ class GoogleMapsScraper(ScraperPort):
         # fetches per scrape (bounding both time and request volume against Google).
         self._detail_fetch_enabled = detail_fetch_enabled
         self._detail_fetch_max = detail_fetch_max
+        # Cap on the time spent inside detail fetches per scrape (paging time is not
+        # counted). Each fetch can take up to two navigation timeouts, and the paging
+        # stream is paused meanwhile, so without this one area could run for many
+        # minutes and blow straight through the job's time budget.
+        self._detail_fetch_budget_s = detail_fetch_budget_s
+        self._monotonic = monotonic
         self._sleep = sleep
         self._jitter_source = jitter_source
 
@@ -134,10 +144,16 @@ class GoogleMapsScraper(ScraperPort):
 
         yielded = 0
         try:
-            stream = self._collect_with_initial_retry(url, query.max_results)
-            async for business in self._with_detail(stream):
-                yielded += 1
-                yield business
+            # aclosing on each layer: when the runner stops early, the whole chain
+            # (and with it the browser context) closes now, inside the runner's
+            # browser slot -- not later under GC, after the slot went to another job.
+            async with (
+                aclosing(self._collect_with_initial_retry(url, query.max_results)) as stream,
+                aclosing(self._with_detail(stream)) as detailed,
+            ):
+                async for business in detailed:
+                    yielded += 1
+                    yield business
         except _PROVIDER_ERRORS as exc:
             # Only domain-level errors leave a provider, each with provider context.
             raise self._with_context(exc, context) from exc
@@ -152,7 +168,9 @@ class GoogleMapsScraper(ScraperPort):
             extra={"provider": self.source.value, "term": query.term, "count": yielded},
         )
 
-    async def _collect_with_initial_retry(self, url: str, limit: int) -> AsyncIterator[RawBusiness]:
+    async def _collect_with_initial_retry(
+        self, url: str, limit: int
+    ) -> AsyncGenerator[RawBusiness]:
         """Collect, retrying a transient failure only while nothing has yielded.
 
         Once a result is streamed the run is no longer idempotent (re-running
@@ -164,9 +182,10 @@ class GoogleMapsScraper(ScraperPort):
             attempt += 1
             produced = 0
             try:
-                async for business in self._collect_once(url, limit):
-                    produced += 1
-                    yield business
+                async with aclosing(self._collect_once(url, limit)) as businesses:
+                    async for business in businesses:
+                        produced += 1
+                        yield business
                 return
             except _RETRYABLE_ENGINE_ERRORS as exc:
                 if produced > 0 or attempt >= self._retry_policy.max_attempts:
@@ -184,10 +203,13 @@ class GoogleMapsScraper(ScraperPort):
                 )
                 await self._sleep(delay)
 
-    async def _collect_once(self, url: str, limit: int) -> AsyncIterator[RawBusiness]:
+    async def _collect_once(self, url: str, limit: int) -> AsyncGenerator[RawBusiness]:
         collector = ResultCollector(parse_snapshot, fingerprint=self._fingerprint)
-        async for business in collector.collect(self._guarded_snapshots(url), limit=limit):
-            yield business
+        async with aclosing(
+            collector.collect(self._guarded_snapshots(url), limit=limit)
+        ) as businesses:
+            async for business in businesses:
+                yield business
 
     async def _guarded_snapshots(self, url: str) -> AsyncIterator[PageSnapshot]:
         """Pass engine snapshots through, raising on a Google anti-bot wall.
@@ -218,7 +240,7 @@ class GoogleMapsScraper(ScraperPort):
 
     async def _with_detail(
         self, businesses: AsyncIterator[RawBusiness]
-    ) -> AsyncIterator[RawBusiness]:
+    ) -> AsyncGenerator[RawBusiness]:
         """Fill missing phones from each result's detail page (I1).
 
         Only results whose list card had no phone are fetched, and only up to
@@ -232,11 +254,21 @@ class GoogleMapsScraper(ScraperPort):
             return
 
         fetched = 0
+        # Only time spent on detail pages counts against the budget; list paging
+        # (navigation, scrolling) has its own limit and must not use this one up.
+        spent = 0.0
         async for business in businesses:
             place_url = business.extra.get("place_url")
-            if not business.raw_phone and place_url and fetched < self._detail_fetch_max:
+            if (
+                not business.raw_phone
+                and place_url
+                and fetched < self._detail_fetch_max
+                and spent < self._detail_fetch_budget_s
+            ):
                 fetched += 1
+                started = self._monotonic()
                 business = await self._fill_from_detail(business, place_url)
+                spent += self._monotonic() - started
             yield business
 
     async def _fill_from_detail(self, business: RawBusiness, place_url: str) -> RawBusiness:

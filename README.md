@@ -119,6 +119,7 @@ Stop the backend with `Ctrl+C`.
 |---|---|---|---|---|
 | Google Maps | `google_maps` | Headless Chromium scrape **on the server** | Rare on Maps directly; the enricher mines the business website | Best coverage; a single query lists only ~100 places (auto-expansion goes further). Against Google's ToS. |
 | Google Maps (in your browser) | `google_maps_client` | The extension scrapes **in the user's own tab**; the server only receives and stores | Same — the server enriches from the business website | Same coverage as above, but each user's requests leave from their own IP instead of the server's. See below. |
+| Google Places API | `google_places` | The official Places API (New) Text Search over HTTP + JSON. **No browser** | Phone and website come from the API; the enricher mines the website for email | About 1 s per area, no CAPTCHA, legal. Paid per request (Text Search Enterprise SKU, 1,000 free a month), at most 60 places per query. Off until both `LG_GOOGLE_PLACES__ENABLED=true` and an API key are set; see DEPLOYMENT.md §4.4. |
 | OpenStreetMap | `open_street_map` | HTTP + JSON via Nominatim (geocode) + Overpass (POIs) | None from OSM itself, but a listed `website` is enriched for email | Free, legal, no anti-bot. Coverage varies by area. |
 
 ### Where Google scraping runs

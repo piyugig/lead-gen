@@ -72,8 +72,9 @@ ENV LG_APP__ENVIRONMENT=production \
 
 EXPOSE 8000
 
-# Healthy/degraded answer 200; unhealthy answers 503 (urlopen raises) -> unhealthy.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4).status==200 else 1)"]
+# Liveness only: /health/live answers 200 while the event loop is responsive. The
+# full /health (DB, browser) is for readiness -- a busy DB must not restart us.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/live', timeout=8).status==200 else 1)"]
 
 ENTRYPOINT ["docker-entrypoint.sh"]

@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 
 from app.core.logging_config import get_logger
 from app.domain.ports.http_client import HttpClientPort
-from app.modules.scraping.providers.openstreetmap._transport import fetch_json
+from app.modules.scraping.providers.openstreetmap._transport import OVERPASS_THROTTLE, fetch_json
 from app.modules.scraping.providers.openstreetmap.categories import OsmTag
 from app.modules.scraping.providers.openstreetmap.geocode import GeoArea
 
@@ -72,7 +72,8 @@ class OverpassClient:
         `_transport.fetch_json`; a 200 with no elements is simply an empty list.
         """
         url = f"{self._base_url}?{urlencode({'data': query})}"
-        payload = await fetch_json(self._http_client, url, service="overpass")
+        async with OVERPASS_THROTTLE.slot():
+            payload = await fetch_json(self._http_client, url, service="overpass")
         elements = payload.get("elements") if isinstance(payload, dict) else None
         if not isinstance(elements, list):
             return []

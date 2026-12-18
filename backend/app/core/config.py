@@ -100,7 +100,9 @@ class Section(BaseModel):
     Configuration is a fact about the process, not a variable.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    # hide_input_in_errors: a rejected value (a malformed API key, a secret) must
+    # never be echoed into a startup traceback or a log.
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
 
 class AppSection(Section):
@@ -258,6 +260,8 @@ class ScrapingSection(Section):
     # search to bound time and request volume against Google.
     detail_fetch_enabled: bool
     detail_fetch_max: int = Field(ge=0)
+    # Wall-clock seconds one scrape may spend on detail pages before it stops.
+    detail_fetch_budget_s: float = Field(default=90.0, gt=0)
 
     # --- Anti-detection (stealth) ------------------------------------------
     # Master switch for the stealth layer; when off, no launch flags, timezone
@@ -355,6 +359,17 @@ class EnrichmentSection(Section):
     enabled: bool
     # Per-request timeout when fetching a business website, in milliseconds.
     request_timeout_ms: int = Field(gt=0)
+    # The most bytes of one response body to download; the rest is never fetched.
+    max_response_bytes: int = Field(default=2_097_152, gt=0)
+    # Refuse to fetch loopback/private/link-local/internal hosts (SSRF guard). Only
+    # a test that serves a site from 127.0.0.1 turns this off.
+    block_private_networks: bool = True
+    # Route enrichment through HTTP(S)_PROXY/ALL_PROXY from the environment. Off by
+    # default: behind a proxy the guard can only vet a URL's shape, not where its
+    # name resolves (``169.254.169.254.nip.io``). Turn on only for a host that can
+    # reach the internet solely through such a proxy. `proxy.use_for_enrichment`
+    # (a configured proxy) is unaffected.
+    allow_environment_proxies: bool = False
     # A coherent crawler identity, its own knob (separate from the stealth scraper
     # UA), sent on every enrichment request.
     user_agent: str = Field(min_length=1)
@@ -465,6 +480,10 @@ class OpenStreetMapSection(Section):
     # Upper bound on elements Overpass returns for one query (a scrape cap that
     # complements the request's own max_results).
     max_elements: int = Field(gt=0)
+    # How many Nominatim / Overpass requests may be in flight at once, process-wide
+    # (per service). Request starts are also spaced (Nominatim: 1/s), but spacing
+    # alone lets slow Overpass queries pile up and earn 429s.
+    max_concurrent_requests: int = Field(default=2, ge=1)
     # Retry/backoff for the (idempotent) geocode + Overpass calls, built into a
     # `RetryPolicy` by the container. Only transient failures are retried.
     retry_max_attempts: int = Field(ge=1)
@@ -472,6 +491,73 @@ class OpenStreetMapSection(Section):
     retry_max_delay_s: float = Field(ge=0)
     retry_multiplier: float = Field(ge=1.0)
     retry_jitter: float = Field(ge=0.0, le=1.0)
+
+
+class GooglePlacesSection(Section):
+    """The Google Places API (New) provider: Google's data, without a browser.
+
+    One Text Search request returns up to 20 places with phone and website, and
+    pagination reaches at most 60 per query. Every request asking for phone or
+    website is billed at the Text Search *Enterprise* SKU, so the request volume is
+    capped here (`max_pages`, `max_requests_per_day`) -- an expanding sweep over
+    hundreds of areas would otherwise run up a bill unnoticed.
+    """
+
+    # Master switch: off => not built or registered. Off by default: it needs a key.
+    enabled: bool = False
+    # The API key (Google Cloud -> Places API (New) enabled). A secret: set it from
+    # the environment (LG_GOOGLE_PLACES__API_KEY), never in a committed file.
+    api_key: str = ""
+    # The Text Search (New) endpoint.
+    endpoint: str = Field(
+        default="https://places.googleapis.com/v1/places:searchText", min_length=1
+    )
+    # Per-request timeout, in milliseconds.
+    request_timeout_ms: int = Field(default=15000, gt=0)
+    # Pages fetched per query (20 places each; Google stops at 3 pages / 60 places).
+    max_pages: int = Field(default=3, ge=1, le=3)
+    # Language of names/addresses in the response.
+    language_code: str = Field(default="en", min_length=2)
+    # Process-wide cap on API requests per UTC day; 0 = no cap. Counted in memory,
+    # so it restarts with the process -- a cost brake, not an accounting system.
+    # 31/day keeps even a 31-day month (961) inside the Enterprise SKU's free
+    # 1,000 a month -- as long as the process is not restarted mid-day.
+    max_requests_per_day: int = Field(default=31, ge=0)
+    # Retry/backoff for the idempotent search calls (429 and 5xx only).
+    retry_max_attempts: int = Field(default=3, ge=1)
+    retry_base_delay_s: float = Field(default=1.0, ge=0)
+    retry_max_delay_s: float = Field(default=8.0, ge=0)
+    retry_multiplier: float = Field(default=2.0, ge=1.0)
+    retry_jitter: float = Field(default=0.2, ge=0.0, le=1.0)
+
+    @field_validator("api_key")
+    @classmethod
+    def _strip_the_key(cls, value: str) -> str:
+        """Trim a pasted key: a trailing newline from a secret file is not part of it."""
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _require_a_usable_key_when_enabled(self) -> GooglePlacesSection:
+        """Enabled without a sendable key would fail every search; fail at startup.
+
+        Checked only when the provider is on: with it off the key is never sent,
+        so a leftover malformed value must not stop the whole service booting.
+        """
+        if not self.enabled:
+            return self
+        key = self.api_key
+        if not key:
+            raise ValueError(
+                "google_places.enabled is true but google_places.api_key is empty. Set "
+                "LG_GOOGLE_PLACES__API_KEY or turn the provider off."
+            )
+        if any(character.isspace() for character in key):
+            raise ValueError("google_places.api_key must not contain whitespace.")
+        # Sent as an HTTP header, which carries printable ASCII only: a non-ASCII
+        # or control character would fail every request at send time.
+        if any(not ("!" <= character <= "~") for character in key):
+            raise ValueError("google_places.api_key must contain only printable ASCII characters.")
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +658,11 @@ def _resolve_environment() -> Environment:
         ) from exc
 
 
+# The development-only mock secret committed in config/default.yaml. Starting with
+# auth enabled while it is still in use is refused (see Settings).
+SHIPPED_MOCK_SECRET: Final[str] = "dev-only-mock-secret-change-me-in-production-32b"  # noqa: S105 -- the public dev value the guard refuses
+
+
 class AuthSection(Section):
     """Authentication (Milestone 6): how a bearer token is validated.
 
@@ -638,18 +729,24 @@ class ProxySection(Section):
     @field_validator("server", mode="after")
     @classmethod
     def _validate_server(cls, value: str) -> str:
-        """A blank server is allowed (proxying off); anything else must be usable."""
+        """A blank server is allowed (proxying off); anything else must be usable.
+
+        No message echoes the value: it may embed a username and password, and
+        these messages end up in the startup error and the logs. Only a scheme
+        written before "://" is shown, since that part cannot hold credentials.
+        """
         if not value:
             return value
         parsed = urlparse(value)
         if parsed.scheme not in _PROXY_SCHEMES:
             valid = ", ".join(sorted(_PROXY_SCHEMES))
+            got = f"scheme {parsed.scheme!r}" if "://" in value else "no scheme"
             raise ValueError(
                 f"proxy.server must use one of these schemes: {valid} "
-                f"(got {value!r}). Chromium cannot authenticate SOCKS proxies."
+                f"(got {got}). Chromium cannot authenticate SOCKS proxies."
             )
         if not parsed.hostname:
-            raise ValueError(f"proxy.server needs a host, e.g. http://host:port (got {value!r}).")
+            raise ValueError("proxy.server needs a host, e.g. http://host:port.")
         if parsed.username or parsed.password:
             raise ValueError(
                 "proxy.server must not embed credentials -- put them in "
@@ -748,6 +845,7 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="forbid",  # an unknown key in YAML is a typo, and typos must be loud
         frozen=True,  # configuration is immutable once loaded
+        hide_input_in_errors=True,  # never echo a rejected secret into a traceback
     )
 
     app: AppSection
@@ -759,6 +857,7 @@ class Settings(BaseSettings):
     enrichment: EnrichmentSection
     jobs: JobsSection
     openstreetmap: OpenStreetMapSection
+    google_places: GooglePlacesSection = Field(default_factory=GooglePlacesSection)
     auth: AuthSection
     rate_limit: RateLimitSection
     proxy: ProxySection
@@ -785,6 +884,30 @@ class Settings(BaseSettings):
             ),
             YamlConfigSource(settings_cls, DEFAULT_CONFIG_FILE, required=True),
         )
+
+    @model_validator(mode="after")
+    def _refuse_the_shipped_mock_secret(self) -> Settings:
+        """Refuse to start with auth on, mode='mock' and the committed mock secret.
+
+        That secret is in the repository, so anyone could mint a valid token for
+        such an instance. docker-compose.yml already refuses to start without a
+        secret of its own; this guard covers every other way of starting the app
+        (k8s, a bare `uvicorn`). The test environment is exempt so fixtures can
+        enable auth with the default config.
+        """
+        auth = self.auth
+        if (
+            auth.enabled
+            and auth.mode == "mock"
+            and auth.mock_secret == SHIPPED_MOCK_SECRET
+            and not self.app.is_test
+        ):
+            raise ValueError(
+                "auth is enabled in mode 'mock' with the mock_secret committed in "
+                "config/default.yaml. Set LG_AUTH__MOCK_SECRET to 32+ random characters "
+                "(or turn auth off with LG_AUTH__ENABLED=false)."
+            )
+        return self
 
     # --- Derived paths -----------------------------------------------------
     @property

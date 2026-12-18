@@ -132,8 +132,14 @@ in two adjacent areas is counted once.
   30 min**) or the area ceiling `max_expansion_areas` (default **300**) → **PARTIAL**,
   with a note like "Found N of M requested leads before the time budget was reached".
 
-An area that errors or is blocked is skipped, never fatal; if some areas were
-skipped before the target was met, the job ends **PARTIAL**.
+An area that errors or is blocked is skipped and the search goes on; if some
+areas were skipped before the target was met, the job ends **PARTIAL**.
+
+The exception is a search that found **no lead at all**. It ends **FAILED**, with
+the same error code a single-spot search would give, when no provider got through
+in any area and at least one of them failed or was blocked (a CAPTCHA, a refused
+API key), or when every provider was blocked. A browser search that never started
+because the side panel was closed, on its own, still ends **PARTIAL**.
 
 **To search only one spot** (a single neighbourhood, no expansion), tick
 **Search only this exact location**. Then Max results just caps that one query
@@ -264,16 +270,24 @@ service and hands you an https address. It works behind a home connection with n
 public IP, and — importantly — it does **not** require exposing any port: the
 tunnel reaches your backend on `127.0.0.1`, exactly where it already listens.
 
-1. Start the backend as usual (`scripts\run.ps1`, or `docker compose up -d`).
+1. Put a signing secret in `.env` (in the project root): `LG_AUTH__MOCK_SECRET=`
+   followed by 32+ random characters (see DEPLOYMENT.md section 2). This holds with
+   or without Docker: compose refuses to start without one, and once auth is on
+   (step 2) the backend itself refuses to start with the secret committed in
+   `config/default.yaml`, including under `scripts\run.ps1`.
 2. **Turn authentication on.** The moment the backend is reachable from the
    internet, an open one means anyone who finds the address can read every lead in
-   it. Set `LG_AUTH__ENABLED=true` and restart. This is a requirement, not advice.
+   it. Set `LG_AUTH__ENABLED=true` and start the backend (`scripts\run.ps1`, or
+   `docker compose up -d`). This is a requirement, not advice.
 3. Run a tunnel pointed at `http://127.0.0.1:8000`. It prints an https address.
 4. On the other computer: install the extension, open the side panel, open
    **Settings**, paste that https address, and press Save.
 5. Chrome asks whether the extension may access that address. Allow it — the
    extension is asking for that one address and nothing else.
-6. Sign in with a token minted by `scripts\mint_dev_token.py`.
+6. Sign in with a token minted by `scripts\mint_dev_token.py --email you@example.com`.
+   It signs with the secret from `.env`. If the backend runs elsewhere (a
+   container, another machine), pass that backend's secret with
+   `--secret <the LG_AUTH__MOCK_SECRET value>`, or the token will be rejected.
 
 The address a free tunnel gives you usually changes each time you restart it; put
 the new one into Settings again. A permanent address is what a real deployment is

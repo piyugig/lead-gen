@@ -21,7 +21,30 @@ extension talks to. One container serves many users (multi-tenant).
 
 ## 2. Quick start
 
-From the project root (the directory with this file and the `Dockerfile`):
+From the project root (the directory with this file and the `Dockerfile`).
+
+Before the first start, create a `.env` file next to `docker-compose.yml` with a
+token-signing secret (compose refuses to start without one). `.env` is git-ignored;
+never commit it.
+
+```bash
+echo "LG_AUTH__MOCK_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" >> .env
+```
+
+On Windows (PowerShell):
+
+```powershell
+Add-Content -Encoding ascii .env "LG_AUTH__MOCK_SECRET=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+```
+
+Or open `.env` in an editor and add `LG_AUTH__MOCK_SECRET=` followed by 32+ random
+characters.
+
+Outside Docker (k8s, a bare `uvicorn`), the app itself refuses to start when auth
+is on in `mock` mode and the secret is still the one committed in
+`config/default.yaml`.
+
+Then build and start:
 
 ```bash
 docker compose up -d --build
@@ -112,9 +135,18 @@ which matters because a single expanding search may legitimately run for the ful
 | `LG_JOBS__BROWSERLESS_SCRAPE_CONCURRENCY` | `3` | The same for HTTP-only providers (OpenStreetMap via Nominatim/Overpass). Wider because the constraint there is the free endpoint's politeness policy, not this server's resources. |
 | `LG_JOBS__GLOBAL_ENRICHMENT_CONCURRENCY` | `10` | Website fetches (email/socials harvesting) in flight across **all** jobs. Stops parallel jobs from multiplying `lead_enrichment_concurrency` into something that behaves like a crawler. |
 | `LG_JOBS__LEAD_ENRICHMENT_CONCURRENCY` | `5` | Website fetches in flight **within** one job. The global cap above is the real limit when several jobs run. |
-| `LG_JOBS__MAX_AREA_TIME_BUDGET_S` | `1800.0` | Hard wall-clock stop for one auto-expanding search (~30 min). On reaching it the job stops opening new areas and finishes `PARTIAL` — it never runs forever. |
-| `LG_JOBS__MAX_EXPANSION_AREAS` | `300` | Second backstop: localities one expanding search may sweep. Reaching it also finishes `PARTIAL`. |
+| `LG_JOBS__MAX_AREA_TIME_BUDGET_S` | `1800.0` | Hard wall-clock stop for one auto-expanding search (~30 min). On reaching it the job stops opening new areas and finishes `PARTIAL` — it never runs forever. (A sweep that found no lead at all can end `FAILED` instead; see the note below this table.) |
+| `LG_JOBS__MAX_EXPANSION_AREAS` | `300` | Second backstop: localities one expanding search may sweep. Reaching it also finishes `PARTIAL` (with the same no-lead exception). |
 | `LG_JOBS__MAX_EXPANSION_RADIUS_KM` | `60.0` | How far expansion reaches into neighbouring districts once the origin's own city is exhausted. 60 km spans a metro and its satellite towns. |
+
+An area that errors or is walled is skipped and the sweep goes on, so a limit or
+a skipped area normally ends the job `PARTIAL`. The exception is a sweep that
+found **no lead at all**: it ends `FAILED`, with the same error code a
+single-area search would give, when no provider got through in any area (no
+leads and no clean "nothing here") and at least one of them failed or hit a
+CAPTCHA/block, or when every provider was walled out by a CAPTCHA or a block. A
+client scrape that nobody ran (side panel closed), on its own, still ends
+`PARTIAL`.
 
 Two of these interact with storage, and the default reflects it:
 
@@ -143,7 +175,7 @@ other, and it costs nothing.
 | Variable | Default | Purpose |
 |---|---|---|
 | `LG_CLIENT_SCRAPE__GOOGLE_EXECUTION` | `server` | `server`: this backend scrapes Google itself, from its own IP. `client`: each user's extension scrapes in their own browser and posts the results back. **Mutually exclusive** — in `client` mode the server-side Google provider is not registered, so it cannot be selected by accident. |
-| `LG_CLIENT_SCRAPE__CLAIM_TIMEOUT_S` | `60.0` | How long a published task waits for a browser to take it. Exceeding it means nobody is listening — usually the side panel is closed — and the job finishes `PARTIAL` saying so. |
+| `LG_CLIENT_SCRAPE__CLAIM_TIMEOUT_S` | `60.0` | How long a published task waits for a browser to take it. Exceeding it means nobody is listening — usually the side panel is closed. If that was the only provider, the job finishes `PARTIAL` saying so; if another provider failed or was blocked and nothing got through, the job finishes `FAILED` with that provider's error code, and the message still names the closed panel. |
 | `LG_CLIENT_SCRAPE__IDLE_TIMEOUT_S` | `120.0` | How long a claimed task may go silent before it is presumed dead. Must exceed the slowest single page a client will scrape, or a working scrape is declared dead mid-run. |
 | `LG_CLIENT_SCRAPE__MAX_BATCH_SIZE` | `100` | Records one delivery may carry. |
 | `LG_CLIENT_SCRAPE__MAX_RECORDS_MULTIPLIER` | `3.0` | Ceiling on a task's total records, as a multiple of the search's own `max_results`. Above 1 because deduplication happens after delivery. |
@@ -166,6 +198,15 @@ them freely, and do not raise them without a reason.
 **Single-process state.** Open tasks live in memory, like the rate limiter's
 buckets. A second backend instance would not see them, so running more than one
 replica needs shared state (Redis) in both places first.
+
+**Deploy with a `Recreate` strategy, never a rolling update.** At startup the
+service closes every job still marked `PENDING`/`RUNNING`, because its job queue
+lives in memory and a restart orphans them. If the new pod starts while the old
+one is still running (a rolling update with `maxSurge`), it closes jobs that are
+in fact still running. The start, progress, final and recovery writes are all
+conditional on the job's stored status, so neither pod can reopen or overwrite a
+job the other closed, but the user still sees it end `FAILED` or `PARTIAL`
+early. On Kubernetes, set `spec.strategy.type: Recreate` with `replicas: 1`.
 
 #### Verifying it took effect
 
@@ -198,6 +239,45 @@ mode exists for, and it can only be shown with two machines on two connections:
 If a user reports rate limiting, it will be their own account and their own
 address — by design, and disclosed to them before their first search.
 
+### 4.4 Google Places API provider (fast, browser-free Google data)
+
+`google_places` gets Google's business data from the official Places API (New)
+rather than a rendered Maps page. It needs no Chromium, takes about a second per
+area and is never shown a CAPTCHA. It is off until you turn it on and set a key.
+
+1. In Google Cloud, create a project, turn billing on and enable **Places API (New)**.
+2. Create an API key and restrict it to *Places API (New)* (and to your server IP).
+3. Set **both** `ENABLED` and `API_KEY` below in the backend's environment (for
+   Docker, in `.env`; both compose files pass all four variables through), never
+   in a committed file. The key alone does not turn the provider on. Under Docker
+   the compose files always set these four, with the defaults shown, so a
+   `google_places` entry in `config/*.yaml` has no effect there: change them in
+   `.env`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LG_GOOGLE_PLACES__ENABLED` | `false` | Registers the `google_places` provider. Startup fails if this is on and the key is empty. |
+| `LG_GOOGLE_PLACES__API_KEY` | empty | The API key. |
+| `LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY` | `31` | Cap on API requests per UTC day across all jobs (0 = no cap). Counted in memory, so a restart resets it. |
+| `LG_GOOGLE_PLACES__MAX_PAGES` | `3` | Pages per query, 20 places each. Google stops at 60 places. |
+
+**Cost.** Each request asks for phone and website, so Google bills it at the
+*Text Search Enterprise* SKU, which includes 1,000 free requests a month. One area
+costs 1–3 requests. The default daily cap of 31 keeps a month inside the free tier
+(31 × 31 = 961), as long as the backend is not restarted: the count is in memory,
+so each restart grants that day a fresh 31. A request that never reached Google,
+or that Google answered with 429 or a 5xx, is not counted.
+An expanding search over many areas spends the cap quickly; raise it once you have
+checked the current price on Google's pricing page. When the cap or a key problem
+stops the provider, an expanding search keeps going with its other providers and
+the job ends `PARTIAL` with the reason (or `COMPLETED`, still naming the blocked
+provider, if the others reach the requested count). If it stops every provider
+before a single lead is found, as a revoked key does on a Places-only search, the
+job ends `FAILED` with error code `BLOCKED_BY_TARGET`.
+
+Verify: `GET /api/v1/providers` lists `google_places`. Then search with
+`"providers":["google_places"]`.
+
 ## 5. Data & persistence
 
 State lives in the named volume `leadgen-data` mounted at `/app/data`:
@@ -229,6 +309,9 @@ Then the extension is configured to call `https://api.your-domain.com`.
 git pull                       # or copy the new source
 docker compose up -d --build   # rebuild + restart; the volume (data) is kept
 ```
+
+A checkout from before `LG_AUTH__MOCK_SECRET` became mandatory will not start
+until `.env` has one; add it as in section 2.
 
 Database migrations run automatically on start.
 

@@ -316,15 +316,19 @@ class SearchJob:
             self, leads_found=leads_found, message=message if message is not None else self.message
         )
 
-    def complete(self, now: datetime, *, leads_found: int) -> SearchJob:
-        """`RUNNING` -> `COMPLETED`: the scrape ran to the end cleanly."""
+    def complete(self, now: datetime, *, leads_found: int, message: str | None = None) -> SearchJob:
+        """`RUNNING` -> `COMPLETED`: the scrape ran to the end cleanly.
+
+        `message` notes something worth knowing about a successful run (e.g. a
+        provider that was blocked while the others still met the target).
+        """
         self._require(JobStatus.RUNNING, action="complete")
         return replace(
             self,
             status=JobStatus.COMPLETED,
             finished_at=now,
             leads_found=leads_found,
-            message="Search completed.",
+            message=message or "Search completed.",
         )
 
     def complete_partial(self, now: datetime, *, leads_found: int, message: str) -> SearchJob:

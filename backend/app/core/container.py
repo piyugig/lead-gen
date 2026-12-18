@@ -68,10 +68,19 @@ from app.modules.scraping.providers.google_maps.client_instructions import (
     google_maps_instructions,
 )
 from app.modules.scraping.providers.google_maps.provider import GoogleMapsScraper
+from app.modules.scraping.providers.google_places import (
+    DailyRequestBudget,
+    GooglePlacesScraper,
+    PlacesTextSearchClient,
+)
 from app.modules.scraping.providers.openstreetmap import (
     NominatimGeocoder,
     OpenStreetMapScraper,
     OverpassClient,
+)
+from app.modules.scraping.providers.openstreetmap._transport import (
+    NOMINATIM_THROTTLE,
+    OVERPASS_THROTTLE,
 )
 from app.modules.scraping.registry import ScraperRegistry
 from app.modules.scraping.runner import SearchRunner
@@ -114,6 +123,7 @@ class Container:
         self._scraper_registry: ScraperRegistry | None = None
         self._http_client: HttpxClient | None = None
         self._osm_http_client_instance: HttpxClient | None = None
+        self._google_places_http_client_instance: HttpxClient | None = None
         self._enricher: EnricherPort | None = None
         self._exporter: ExporterPort | None = None
         self._token_validator: TokenValidatorPort | None = None
@@ -238,6 +248,8 @@ class Container:
             scrapers: list[ScraperPort] = [self._google_provider()]
             if self._settings.openstreetmap.enabled:
                 scrapers.append(self._open_street_map_scraper())
+            if self._settings.google_places.enabled:
+                scrapers.append(self._google_places_scraper())
             self._scraper_registry = ScraperRegistry(scrapers)
         return self._scraper_registry
 
@@ -282,6 +294,10 @@ class Container:
         """
         osm = self._settings.openstreetmap
         http = self._osm_http_client()
+        # The throttles are process-wide (one IP, one budget); only their limit is
+        # configuration.
+        for throttle in (NOMINATIM_THROTTLE, OVERPASS_THROTTLE):
+            throttle.configure(max_concurrent=osm.max_concurrent_requests)
         return OpenStreetMapScraper(
             NominatimGeocoder(http, base_url=osm.nominatim_url),
             OverpassClient(http, base_url=osm.overpass_url),
@@ -290,6 +306,44 @@ class Container:
             max_elements=osm.max_elements,
             query_timeout_s=max(1, osm.request_timeout_ms // 1000),
         )
+
+    def _google_places_scraper(self) -> GooglePlacesScraper:
+        """Assemble the Google Places API provider. Built only when enabled."""
+        places = self._settings.google_places
+        client = PlacesTextSearchClient(
+            self._google_places_http_client(),
+            endpoint=places.endpoint,
+            api_key=places.api_key,
+            language_code=places.language_code,
+            budget=DailyRequestBudget(places.max_requests_per_day),
+        )
+        return GooglePlacesScraper(
+            client,
+            fingerprint=self._fingerprint(),
+            retry_policy=RetryPolicy(
+                max_attempts=places.retry_max_attempts,
+                base_delay_seconds=places.retry_base_delay_s,
+                max_delay_seconds=places.retry_max_delay_s,
+                multiplier=places.retry_multiplier,
+                jitter=places.retry_jitter,
+            ),
+            max_pages=places.max_pages,
+        )
+
+    def _google_places_http_client(self) -> HttpxClient:
+        """A dedicated client for the Places API, closed on shutdown when enabled.
+
+        Never proxied: the API authenticates by key, not by IP, so a proxy would only
+        add latency and a failure point.
+        """
+        if self._google_places_http_client_instance is None:
+            places = self._settings.google_places
+            self._google_places_http_client_instance = HttpxClient(
+                user_agent="LeadGenerator/1.0",
+                request_timeout_ms=places.request_timeout_ms,
+                total_timeout_factor=2.0,
+            )
+        return self._google_places_http_client_instance
 
     def _osm_http_client(self) -> HttpxClient:
         """A dedicated HTTP client for OSM, with its own User-Agent and timeout.
@@ -329,6 +383,7 @@ class Container:
             retry_policy=self._scrape_retry_policy(),
             detail_fetch_enabled=self._settings.scraping.detail_fetch_enabled,
             detail_fetch_max=self._settings.scraping.detail_fetch_max,
+            detail_fetch_budget_s=self._settings.scraping.detail_fetch_budget_s,
         )
 
     def _fingerprint(self) -> Callable[[RawBusiness], Fingerprint]:
@@ -367,6 +422,10 @@ class Container:
                 user_agent=self._settings.enrichment.user_agent,
                 request_timeout_ms=self._settings.enrichment.request_timeout_ms,
                 proxy_url=self._http_proxy_url(use_proxy=self._settings.proxy.use_for_enrichment),
+                max_body_bytes=self._settings.enrichment.max_response_bytes,
+                block_private_networks=self._settings.enrichment.block_private_networks,
+                total_timeout_factor=2.0,
+                allow_environment_proxies=self._settings.enrichment.allow_environment_proxies,
             )
         return self._http_client
 
@@ -578,6 +637,10 @@ class Container:
         # and timeout); close it too, but only when the provider is enabled.
         if self._settings.openstreetmap.enabled:
             self.register_shutdown_hook("openstreetmap_http", self._osm_http_client().aclose)
+        if self._settings.google_places.enabled:
+            self.register_shutdown_hook(
+                "google_places_http", self._google_places_http_client().aclose
+            )
         # Touch the health service, the scraper registry and the enricher so that a
         # wiring mistake (a missing config value, two providers claiming one
         # source) surfaces at startup rather than on the first request. None of
@@ -587,6 +650,7 @@ class Container:
         _ = self.enricher
         # Start the job runner last so its shutdown hook runs first (LIFO),
         # cancelling any in-flight job before the browser/HTTP/DB it uses close.
+        await self.search_runner.recover_interrupted()
         self.search_runner.start()
         self.register_shutdown_hook("job_runner", self.search_runner.stop)
         logger.info(

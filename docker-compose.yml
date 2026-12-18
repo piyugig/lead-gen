@@ -34,12 +34,21 @@ services:
       # Required before exposing this backend anywhere. Mint dev tokens with
       # scripts/mint_dev_token.py; switch mode to 'nqd' once NQD's OAuth is wired.
       LG_AUTH__ENABLED: "true"
-      # The signing secret for dev tokens. The fallback is the value committed in
-      # config/default.yaml -- fine on a closed machine, NOT fine once the backend
-      # is reachable, because anyone with this repository could then mint a valid
-      # token. Put a real one in a local `.env` file (git-ignored) as
-      # LG_AUTH__MOCK_SECRET=... before exposing anything.
-      LG_AUTH__MOCK_SECRET: "${LG_AUTH__MOCK_SECRET:-dev-only-mock-secret-change-me-in-production-32b}"
+      # The signing secret for dev tokens. No fallback: compose refuses to start
+      # until a real secret is set in a local `.env` file (git-ignored), so the
+      # public default in config/default.yaml can never sign tokens here. Generate
+      # one with: python -c "import secrets; print(secrets.token_urlsafe(48))"
+      LG_AUTH__MOCK_SECRET: "${LG_AUTH__MOCK_SECRET:?Set LG_AUTH__MOCK_SECRET in .env (32+ random chars)}"
+      # --- Google Places API provider (DEPLOYMENT.md section 4.4) ---
+      # Both are needed: ENABLED registers the provider, the key alone does not.
+      # Put the key in .env (git-ignored), never in this file.
+      # Under Docker these lines always set the value, so they win over any
+      # google_places entry in config/*.yaml: change them in .env, not in YAML.
+      # The fallbacks match config/default.yaml.
+      LG_GOOGLE_PLACES__ENABLED: "${LG_GOOGLE_PLACES__ENABLED:-false}"
+      LG_GOOGLE_PLACES__API_KEY: "${LG_GOOGLE_PLACES__API_KEY:-}"
+      LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY: "${LG_GOOGLE_PLACES__MAX_REQUESTS_PER_DAY:-31}"
+      LG_GOOGLE_PLACES__MAX_PAGES: "${LG_GOOGLE_PLACES__MAX_PAGES:-3}"
       # --- Where Google scraping runs (Milestone 7) ---
       # 'server' (default) scrapes from this container's own IP -- fine for one
       # user, blocked sooner or later once several share it. 'client' moves the

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -39,13 +39,22 @@ class SqlJobLeadRepository(JobLeadRepositoryPort):
         async with self._session_factory() as session, session.begin():
             await session.execute(stmt)
 
-    async def list_for_job(self, job_id: str) -> Sequence[Lead]:
+    async def count_for_job(self, job_id: str) -> int:
+        stmt = select(func.count()).select_from(JobLeadORM).where(JobLeadORM.job_id == job_id)
+        async with self._session_factory() as session:
+            return (await session.execute(stmt)).scalar_one()
+
+    async def list_for_job(
+        self, job_id: str, *, limit: int | None = None, offset: int = 0
+    ) -> Sequence[Lead]:
         stmt = (
             select(LeadORM)
             .join(JobLeadORM, JobLeadORM.lead_id == LeadORM.id)
             .where(JobLeadORM.job_id == job_id)
             # Ascending association id == the order the runner discovered them in.
             .order_by(JobLeadORM.id.asc())
+            .offset(offset)
+            .limit(limit)
         )
         async with self._session_factory() as session:
             rows = (await session.execute(stmt)).scalars().all()

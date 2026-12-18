@@ -161,3 +161,14 @@ class TestCorrelation:
 
     async def test_the_response_time_is_reported(self, client: httpx.AsyncClient) -> None:
         assert float((await client.get(HEALTH_URL)).headers[RESPONSE_TIME_HEADER]) >= 0.0
+
+
+class TestLivenessEndpoint:
+    async def test_it_answers_200_without_probing_components(
+        self, client: httpx.AsyncClient
+    ) -> None:
+        response = await client.get(HEALTH_URL + "/live")
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "alive"}
+        assert response.headers["cache-control"] == "no-store"

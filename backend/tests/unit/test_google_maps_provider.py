@@ -10,7 +10,8 @@ yielded, and every error carries provider context.
 from __future__ import annotations
 
 import functools
-from collections.abc import AsyncIterator, Sequence
+import time
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -124,6 +125,8 @@ def _scraper(
     max_attempts: int = 3,
     detail_fetch_enabled: bool = False,
     detail_fetch_max: int = 60,
+    detail_fetch_budget_s: float = 90.0,
+    monotonic: Callable[[], float] | None = None,
 ) -> GoogleMapsScraper:
     return GoogleMapsScraper(
         browser,
@@ -131,6 +134,8 @@ def _scraper(
         retry_policy=RetryPolicy(max_attempts=max_attempts, base_delay_seconds=0.0, jitter=0.0),
         detail_fetch_enabled=detail_fetch_enabled,
         detail_fetch_max=detail_fetch_max,
+        detail_fetch_budget_s=detail_fetch_budget_s,
+        monotonic=monotonic or time.monotonic,
         sleep=_no_sleep,
         jitter_source=lambda: 0.0,
     )
@@ -235,6 +240,24 @@ class TestPromptTeardown:
         assert len(collected) == 1
         assert browser.closed is True
 
+    @pytest.mark.parametrize("detail_fetch_enabled", [False, True])
+    async def test_a_consumer_stopping_early_closes_the_browser_before_returning(
+        self, detail_fetch_enabled: bool
+    ) -> None:
+        # The runner stops a provider at the sweep target and then releases its
+        # browser slot. The page must be closed by then, not later under GC.
+        browser = ClosingBrowser([_fixture("results_feed.html")])
+        stream = _scraper(browser, detail_fetch_enabled=detail_fetch_enabled).scrape(
+            _QUERY, job_id="test-job"
+        )
+        first = await anext(stream)
+        assert first.name
+        assert browser.closed is False
+
+        await stream.aclose()  # type: ignore[attr-defined]
+
+        assert browser.closed is True
+
 
 class TestRetry:
     async def test_a_transient_failure_before_any_result_is_retried(self) -> None:
@@ -297,6 +320,30 @@ class TestDetailFallback:
         )
         await _drain(_scraper(browser, detail_fetch_enabled=True, detail_fetch_max=0))
         assert browser.fetch_calls == []  # cap of 0 -> no detail page opened
+
+    async def test_the_time_budget_stops_detail_fetching(self) -> None:
+        browser = FakeBrowser(
+            [[_fixture("results_feed.html")]], detail_html=_fixture("detail_page.html")
+        )
+        await _drain(_scraper(browser, detail_fetch_enabled=True, detail_fetch_budget_s=0.0))
+        assert browser.fetch_calls == []  # no budget -> no detail page opened
+
+    async def test_paging_time_does_not_use_up_the_detail_budget(self) -> None:
+        # The clock reads 500 s by the time the phone-less card arrives (a slow
+        # feed), but no time was spent on detail pages yet, so it is still fetched.
+        browser = FakeBrowser(
+            [[_fixture("results_feed.html")]], detail_html=_fixture("detail_page.html")
+        )
+        ticks = iter([500.0, 501.0, 502.0, 503.0])
+        await _drain(
+            _scraper(
+                browser,
+                detail_fetch_enabled=True,
+                detail_fetch_budget_s=10.0,
+                monotonic=lambda: next(ticks),
+            )
+        )
+        assert len(browser.fetch_calls) == 1
 
     async def test_a_detail_fetch_failure_keeps_the_list_data(self) -> None:
         browser = FakeBrowser(

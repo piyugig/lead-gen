@@ -48,6 +48,24 @@ _HOSTNAME_RE: re.Pattern[str] = re.compile(
 
 _NON_DIGITS: re.Pattern[str] = re.compile(r"\D")
 
+# National significant number lengths for the regions this tool searches. Used
+# only to spot a "national" number that already carries its country code (a
+# listing showing "1-800-555-0199" or "91 98765 43210" with no "+"), so the code
+# is not prepended a second time. A region missing here falls back to the
+# E.164 length ceiling alone.
+_NATIONAL_LENGTHS: dict[str, frozenset[int]] = {
+    "1": frozenset({10}),  # US / Canada (NANP)
+    "91": frozenset({10}),  # India
+    "44": frozenset({9, 10}),  # UK
+    "971": frozenset({8, 9}),  # UAE
+}
+# E.164 allows at most 15 digits after the "+".
+_E164_MAX_DIGITS = 15
+# Regions whose national numbers are dialled with a trunk "0" that must be
+# dropped after the country code: "+91 (0)141 ...", "+44 (0)20 ...", "+971 (0)4
+# ...". NANP has no trunk prefix, so "1" is deliberately absent.
+_TRUNK_ZERO_REGIONS: tuple[str, ...] = ("91", "44", "971")
+
 
 @dataclass(frozen=True, slots=True)
 class PhoneNumber:
@@ -93,7 +111,7 @@ class PhoneNumber:
             text = f"+{text[2:]}"
 
         if text.startswith("+"):
-            e164 = f"+{_NON_DIGITS.sub('', text)}"
+            e164 = f"+{_strip_trunk_zero(_NON_DIGITS.sub('', text))}"
         else:
             national = _NON_DIGITS.sub("", text).lstrip("0")
             if not national:
@@ -101,12 +119,63 @@ class PhoneNumber:
             country = _NON_DIGITS.sub("", default_country_code)
             if not country:
                 raise InvalidPhoneNumberError(raw, reason="a national number needs a country code")
+            national = _strip_repeated_country_code(national, country)
             e164 = f"+{country}{national}"
 
         return cls(e164)
 
     def __str__(self) -> str:
         return self.e164
+
+
+def _strip_trunk_zero(digits: str) -> str:
+    """Drop one trunk ``0`` written after a country code that never takes one.
+
+    ``+91 (0)141 234 5678`` is ``9101412345678`` once the punctuation is gone; the
+    ``0`` is the domestic trunk prefix and must not survive into E.164. Only for
+    the regions in `_TRUNK_ZERO_REGIONS`, and only when what remains is a valid
+    national length there, so nothing else is ever rewritten.
+    """
+    for country in _TRUNK_ZERO_REGIONS:
+        if digits.startswith(f"{country}0"):
+            rest = digits[len(country) + 1 :]
+            if len(rest) in _NATIONAL_LENGTHS[country]:
+                return f"{country}{rest}"
+    return digits
+
+
+def _strip_repeated_country_code(national: str, country: str) -> str:
+    """Drop a country code the "national" digits already start with.
+
+    Only when the evidence is clear: the digits start with the code, their own
+    length is *not* a valid national length for that region, and what remains
+    after removing the code *is*. So a genuine Indian mobile that happens to
+    start with 91 (``9198765432``, 10 digits) is left alone, while
+    ``919876543210`` (12 digits) loses its leading ``91``. For a region without
+    known lengths, the code is dropped only if keeping it would overflow E.164.
+    """
+    if not national.startswith(country) or len(national) == len(country):
+        return national
+    remainder = national[len(country) :]
+    lengths = _NATIONAL_LENGTHS.get(country)
+    if lengths is not None:
+        # "91 0141 234 5678": the code, then the trunk 0, then the number. Checked
+        # first: in regions with several valid lengths, "0" + number can itself be
+        # a valid length ("971 04 1234567" -> "041234567" is 9 digits), and the
+        # trunk 0 must not survive into E.164.
+        if (
+            country in _TRUNK_ZERO_REGIONS
+            and len(national) not in lengths
+            and remainder.startswith("0")
+            and len(remainder) - 1 in lengths
+        ):
+            return remainder[1:]
+        if len(national) not in lengths and len(remainder) in lengths:
+            return remainder
+        return national
+    if len(country) + len(national) > _E164_MAX_DIGITS:
+        return remainder
+    return national
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,14 +222,23 @@ class Website:
             raise InvalidWebsiteError(self.url, reason="empty")
 
         candidate = raw if "://" in raw else f"https://{raw}"
-        parsed = urlparse(candidate)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        try:
+            parsed = urlparse(candidate)
+            hostname = parsed.hostname
+            # `.port` raises ValueError for a non-numeric or out-of-range port
+            # ("shop.com:abc", ":99999"), as `urlparse` does for a malformed IPv6
+            # bracket. Either must surface as this value object's own error, or it
+            # escapes every caller that only expects `InvalidWebsiteError`.
+            port = parsed.port
+        except ValueError as exc:
+            raise InvalidWebsiteError(self.url, reason=f"malformed URL ({exc})") from exc
+        if parsed.scheme not in ("http", "https") or not hostname:
             raise InvalidWebsiteError(self.url)
 
-        host = parsed.hostname.lower()
+        host = hostname.lower()
         if not _HOSTNAME_RE.match(host):
             raise InvalidWebsiteError(self.url, reason="not a valid hostname")
-        netloc = f"{host}:{parsed.port}" if parsed.port else host
+        netloc = f"{host}:{port}" if port else host
         normalised = urlunparse(
             (parsed.scheme.lower(), netloc, parsed.path, parsed.params, parsed.query, "")
         )

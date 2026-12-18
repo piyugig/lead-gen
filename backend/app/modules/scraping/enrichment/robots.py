@@ -45,7 +45,13 @@ class RobotsGate:
         if parser is None:
             parser = await self._load(origin)
             self._parsers[origin] = parser
-        return parser.can_fetch(self._user_agent, url)
+        try:
+            return parser.can_fetch(self._user_agent, url)
+        except ValueError:
+            # The stdlib re-quotes the URL and each rule; a lone surrogate or a
+            # malformed URL raises (UnicodeError is a ValueError). Fail open.
+            logger.debug("robots.txt check failed; allowing.", extra={"url": url})
+            return True
 
     async def _load(self, origin: str) -> RobotFileParser:
         """Fetch and parse `origin`'s robots.txt; fail-open to allow-all."""
@@ -59,7 +65,14 @@ class RobotsGate:
             return parser
 
         if response.ok and response.text:
-            parser.parse(response.text.splitlines())
+            try:
+                parser.parse(response.text.splitlines())
+            except ValueError:
+                # A rule the stdlib cannot re-quote (a lone surrogate, which some
+                # charsets decode to) is unreadable: fail open, as for a 404.
+                logger.debug("robots.txt unparsable; allowing.", extra={"origin": origin})
+                parser = RobotFileParser()
+                parser.parse([])
         else:
             # Missing (404), empty, or an error status: allow all, per convention.
             parser.parse([])

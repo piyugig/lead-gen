@@ -136,10 +136,15 @@ class SourceType(StrEnum):
     flag on `GOOGLE_MAPS` because the two produce different `source_ref`
     namespaces and therefore different fingerprints -- treating them as one source
     would silently merge records whose identities we cannot prove are the same.
+
+    `GOOGLE_PLACES` reads Google's place data through the official, paid Places
+    API (New) instead of a rendered page: no browser, no CAPTCHA, about a second
+    per area. Its `source_ref` is the API's place id, a different namespace again.
     """
 
     GOOGLE_MAPS = "google_maps"
     GOOGLE_MAPS_CLIENT = "google_maps_client"
+    GOOGLE_PLACES = "google_places"
     OPEN_STREET_MAP = "open_street_map"
     JUST_DIAL = "just_dial"
     MANUAL = "manual"

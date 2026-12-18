@@ -8,6 +8,7 @@ rather than quietly at runtime?
 
 from __future__ import annotations
 
+import traceback
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,33 @@ class TestProxySection:
             get_settings()
 
         assert "host" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "server",
+        [
+            "socks5://alice:s3cretPass@proxy.example:1080",  # bad scheme, checked first
+            "http://alice:s3cretPass@",  # no host, checked before credentials
+            "alice:s3cretPass@proxy.example:1080",  # no scheme at all
+        ],
+        ids=["bad-scheme", "no-host", "no-scheme"],
+    )
+    def test_a_rejected_server_never_echoes_its_credentials(
+        self, monkeypatch: pytest.MonkeyPatch, server: str
+    ) -> None:
+        # Round 4 review: the scheme and host messages put the raw value in the
+        # startup error, so inline credentials were printed and logged.
+        monkeypatch.setenv("LG_PROXY__ENABLED", "true")
+        monkeypatch.setenv("LG_PROXY__SERVER", server)
+        reset_settings_cache()
+
+        with pytest.raises(ConfigurationError) as exc_info:
+            get_settings()
+
+        output = "".join(traceback.format_exception(exc_info.value))
+        output += repr(getattr(exc_info.value, "details", None))
+        assert "proxy.server" in output
+        assert "s3cretPass" not in output
+        assert "alice" not in output
 
     def test_a_valid_proxy_loads(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("LG_PROXY__ENABLED", "true")
