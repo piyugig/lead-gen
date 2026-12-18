@@ -100,7 +100,9 @@ class Section(BaseModel):
     Configuration is a fact about the process, not a variable.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    # hide_input_in_errors: a rejected value (a malformed API key, a secret) must
+    # never be echoed into a startup traceback or a log.
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
 
 class AppSection(Section):
@@ -531,28 +533,30 @@ class GooglePlacesSection(Section):
     @field_validator("api_key")
     @classmethod
     def _strip_the_key(cls, value: str) -> str:
-        """Trim a pasted key; refuse one with whitespace inside.
+        """Trim a pasted key: a trailing newline from a secret file is not part of it."""
+        return value.strip()
 
-        A trailing newline from a secret file would otherwise pass validation and
-        then make every request fail, because it is sent as a header.
+    @model_validator(mode="after")
+    def _require_a_usable_key_when_enabled(self) -> GooglePlacesSection:
+        """Enabled without a sendable key would fail every search; fail at startup.
+
+        Checked only when the provider is on: with it off the key is never sent,
+        so a leftover malformed value must not stop the whole service booting.
         """
-        key = value.strip()
+        if not self.enabled:
+            return self
+        key = self.api_key
+        if not key:
+            raise ValueError(
+                "google_places.enabled is true but google_places.api_key is empty. Set "
+                "LG_GOOGLE_PLACES__API_KEY or turn the provider off."
+            )
         if any(character.isspace() for character in key):
             raise ValueError("google_places.api_key must not contain whitespace.")
         # Sent as an HTTP header, which carries printable ASCII only: a non-ASCII
         # or control character would fail every request at send time.
         if any(not ("!" <= character <= "~") for character in key):
             raise ValueError("google_places.api_key must contain only printable ASCII characters.")
-        return key
-
-    @model_validator(mode="after")
-    def _require_a_key_when_enabled(self) -> GooglePlacesSection:
-        """Enabled without a key would fail every search with a 403; fail at startup."""
-        if self.enabled and not self.api_key.strip():
-            raise ValueError(
-                "google_places.enabled is true but google_places.api_key is empty. Set "
-                "LG_GOOGLE_PLACES__API_KEY or turn the provider off."
-            )
         return self
 
 
@@ -725,18 +729,24 @@ class ProxySection(Section):
     @field_validator("server", mode="after")
     @classmethod
     def _validate_server(cls, value: str) -> str:
-        """A blank server is allowed (proxying off); anything else must be usable."""
+        """A blank server is allowed (proxying off); anything else must be usable.
+
+        No message echoes the value: it may embed a username and password, and
+        these messages end up in the startup error and the logs. Only a scheme
+        written before "://" is shown, since that part cannot hold credentials.
+        """
         if not value:
             return value
         parsed = urlparse(value)
         if parsed.scheme not in _PROXY_SCHEMES:
             valid = ", ".join(sorted(_PROXY_SCHEMES))
+            got = f"scheme {parsed.scheme!r}" if "://" in value else "no scheme"
             raise ValueError(
                 f"proxy.server must use one of these schemes: {valid} "
-                f"(got {value!r}). Chromium cannot authenticate SOCKS proxies."
+                f"(got {got}). Chromium cannot authenticate SOCKS proxies."
             )
         if not parsed.hostname:
-            raise ValueError(f"proxy.server needs a host, e.g. http://host:port (got {value!r}).")
+            raise ValueError("proxy.server needs a host, e.g. http://host:port.")
         if parsed.username or parsed.password:
             raise ValueError(
                 "proxy.server must not embed credentials -- put them in "
@@ -835,6 +845,7 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="forbid",  # an unknown key in YAML is a typo, and typos must be loud
         frozen=True,  # configuration is immutable once loaded
+        hide_input_in_errors=True,  # never echo a rejected secret into a traceback
     )
 
     app: AppSection

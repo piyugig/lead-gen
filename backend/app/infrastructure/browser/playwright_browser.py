@@ -49,6 +49,16 @@ logger = get_logger(__name__)
 # changed page, cheap to compute. An engine detail, not a provider knob.
 _SIGNATURE_SAMPLE = 5
 
+# How long the "is the browser itself still alive?" probe may take before the
+# browser is treated as dead. Opening an empty context is near-instant on a
+# healthy Chromium.
+_PROBE_TIMEOUT_S = 5
+
+# How long dropping a dead browser (closing it, then stopping its driver) may
+# take, per call. `_discard` runs under the launch lock, so a hung driver must
+# not hold that lock -- and with it every other scrape -- forever.
+_DISCARD_TIMEOUT_S = 10
+
 # Scrolls a container to its bottom and reports the new scroll height, so the
 # caller can stop once the feed stops growing. Returns null if the element is
 # gone, which ends scrolling immediately.
@@ -142,6 +152,10 @@ class PlaywrightBrowser(BrowserPort):
         never raises: on a dead browser it would only mask the real error.
         """
         context: BrowserContext | None = None
+        # The browser this page belongs to. Every "it died" decision below is about
+        # this one, never whatever `self._browser` holds by then: another scrape may
+        # already have relaunched a fresh, healthy browser in the meantime.
+        browser: Browser | None = None
         try:
             browser = await self._ensure_browser()
             try:
@@ -153,7 +167,7 @@ class PlaywrightBrowser(BrowserPort):
                 # Not a Playwright error: the driver process itself is gone (its pipe
                 # closed), while the browser object still reports "connected". Every
                 # later scrape would fail the same way, so drop it and relaunch next time.
-                await self._mark_dead()
+                await self._retire(browser)
                 raise BrowserError(
                     "The browser driver stopped responding; it will be restarted.",
                     details={"url": url},
@@ -174,15 +188,19 @@ class PlaywrightBrowser(BrowserPort):
             ) from exc
         except TargetClosedError as exc:
             # Newer Playwright reports a dead driver (or a crashed Chromium) as
-            # TargetClosedError while `is_connected()` still says True. Treating it
-            # as an ordinary navigation failure would keep the dead engine and fail
-            # every later scrape until a restart, so drop it and relaunch next time.
-            # A page or context that closed on its own costs one relaunch at most.
-            await self._mark_dead()
+            # TargetClosedError while `is_connected()` still says True -- but also a
+            # single crashed tab ("Page crashed"), which leaves Chromium healthy and
+            # every other open page (a list page mid-pagination) still working.
+            # Probe the browser: only a dead one is dropped and relaunched.
+            if await self._is_gone(browser):
+                await self._retire(browser)
+                raise BrowserError(
+                    "The browser closed unexpectedly; it will be restarted.",
+                    details={"url": url},
+                    cause=exc,
+                ) from exc
             raise BrowserError(
-                "The browser closed unexpectedly; it will be restarted.",
-                details={"url": url},
-                cause=exc,
+                f"Failed to {action} {url}.", details={"url": url}, cause=exc
             ) from exc
         except PlaywrightError as exc:
             raise BrowserError(
@@ -192,7 +210,7 @@ class PlaywrightBrowser(BrowserPort):
             # Already in the application's vocabulary (raised by our own page code).
             raise
         except Exception as exc:
-            if not _driver_is_gone(exc, self._browser):
+            if not _driver_is_gone(exc, browser):
                 # A bug in the caller's own page code (e.g. a UnicodeEncodeError
                 # while building a signature). Chromium is fine: keep it, and fail
                 # this page without a retry, since the same input fails the same way.
@@ -206,7 +224,7 @@ class PlaywrightBrowser(BrowserPort):
             # driver"), not its own type. Drop the dead engine so health reports
             # it and the next fetch relaunches, and keep the error retryable so the
             # runner's provider isolation handles it.
-            await self._mark_dead()
+            await self._retire(browser)
             raise BrowserError(
                 "The browser driver stopped responding; it will be restarted.",
                 details={"url": url},
@@ -290,22 +308,60 @@ class PlaywrightBrowser(BrowserPort):
             )
             return self._browser
 
+    async def _is_gone(self, browser: Browser | None) -> bool:
+        """Whether `browser` is really dead, rather than one of its tabs.
+
+        `is_connected()` alone cannot tell: a dead driver can leave it True. So a
+        connected browser is probed by opening (and closing) a throwaway context,
+        bounded so a hung driver cannot stall the scrape.
+        """
+        if browser is None or not browser.is_connected():
+            return True
+        try:
+            async with asyncio.timeout(_PROBE_TIMEOUT_S):
+                probe = await browser.new_context()
+                await probe.close()
+        except Exception:
+            return True
+        return False
+
+    async def _retire(self, browser: Browser | None) -> None:
+        """Drop `browser` as dead -- but only if it is still the current one.
+
+        A page left over from an older browser must never close the one another
+        scrape has since relaunched. Taken under the launch lock, so a retirement
+        and a relaunch cannot interleave.
+        """
+        async with self._launch_lock:
+            if browser is not None and self._browser is not browser:
+                return
+            await self._mark_dead()
+
     async def _mark_dead(self) -> None:
-        """Record a dead browser or driver and drop both, so health says `crashed`."""
+        """Record a dead browser or driver and drop both, so health says `crashed`.
+
+        Callers outside `_ensure_browser` go through `_retire`, which holds the lock.
+        """
         self._failed = True
         await self._discard()
 
     async def _discard(self) -> None:
-        """Drop the browser and driver without raising, so the next launch is fresh."""
+        """Drop the browser and driver without raising, so the next launch is fresh.
+
+        Each close is bounded by `_DISCARD_TIMEOUT_S`: the browser being dropped is
+        often one whose driver has hung, and this runs under the launch lock.
+        """
         browser, driver = self._browser, self._playwright
         self._browser = None
         self._playwright = None
         if browser is not None:
             with suppress(Exception):
-                await browser.close()
+                async with asyncio.timeout(_DISCARD_TIMEOUT_S):
+                    await browser.close()
         if driver is not None:
             with suppress(Exception):
-                await driver.stop()
+                async with asyncio.timeout(_DISCARD_TIMEOUT_S):
+                    await driver.stop()
 
     def _launch_proxy(self) -> ProxySettings | None:
         """The proxy in Playwright's shape, or None to launch without one.

@@ -8,12 +8,14 @@ browser is running.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from playwright._impl._errors import TargetClosedError
 
 from app.core.config import Settings
 from app.core.exceptions import BrowserError, ParseError
-from app.infrastructure.browser import PlaywrightBrowser
+from app.infrastructure.browser import PlaywrightBrowser, playwright_browser
 
 pytestmark = pytest.mark.unit
 
@@ -167,11 +169,139 @@ async def test_a_target_closed_error_while_still_connected_marks_the_browser_dea
     # Round 3 R2: newer Playwright raises TargetClosedError (a Playwright Error)
     # for a dead driver while `is_connected()` stays True. It used to be read as
     # an ordinary navigation failure, so the dead engine was kept for good.
-    browser, _ = _browser_with(settings, TargetClosedError())
+    # Round 4: the browser is now probed first; a dead driver fails the probe.
+    browser = PlaywrightBrowser(settings)
+    fake = _ProbedBrowser(_Context(_Page(TargetClosedError())), probe_works=False)
+    browser._browser = fake  # type: ignore[assignment]
+    browser._playwright = _Driver()  # type: ignore[assignment]
 
     with pytest.raises(BrowserError) as caught:
         await browser.fetch("https://maps.example/")
 
     assert caught.value.retryable is True
+    assert fake.probes == 1
+    assert fake.closed is True
+    assert browser._browser is None
+    assert browser.health_snapshot()["state"] == "crashed"
+
+
+class _HealthyContext:
+    async def close(self) -> None:
+        return None
+
+
+class _ProbedBrowser(_Browser):
+    """Serves the scrape's context; the bare `new_context()` probe works or fails."""
+
+    def __init__(self, context: _Context, *, probe_works: bool) -> None:
+        super().__init__(context)
+        self._probe_works = probe_works
+        self.probes = 0
+
+    async def new_context(self, **kwargs: object) -> _Context:
+        if kwargs:  # the scrape's own context is opened with options
+            return self._context
+        self.probes += 1
+        if not self._probe_works:
+            raise Exception(_DRIVER_GONE)
+        return _HealthyContext()  # type: ignore[return-value]
+
+
+async def test_a_crashed_tab_keeps_the_browser(settings: Settings) -> None:
+    # Round 4 F1: one tab crashing raised TargetClosedError("Page crashed") and
+    # shut the whole Chromium down, cutting other scrapes' pages short (a Maps
+    # list page dropped from 9/9 to 3/9). Chromium itself is fine: keep it.
+    browser = PlaywrightBrowser(settings)
+    fake = _ProbedBrowser(_Context(_Page(TargetClosedError("Page crashed"))), probe_works=True)
+    browser._browser = fake  # type: ignore[assignment]
+    browser._playwright = _Driver()  # type: ignore[assignment]
+
+    with pytest.raises(BrowserError) as caught:
+        await browser.fetch("https://maps.example/")
+
+    assert "restarted" not in caught.value.message
+    assert fake.probes == 1
+    assert fake.closed is False
+    assert browser._browser is fake
+    assert browser.health_snapshot()["state"] == "running"
+
+
+class _PageOfAReplacedBrowser(_Page):
+    """While this page loads, its browser dies and another scrape relaunches one."""
+
+    def __init__(
+        self,
+        error: BaseException,
+        *,
+        owner: _BrowserThatDropsMidPage,
+        engine: PlaywrightBrowser,
+        successor: _Browser,
+    ) -> None:
+        super().__init__(error)
+        self._owner = owner
+        self._engine = engine
+        self._successor = successor
+
+    async def goto(self, _url: str, **_kwargs: object) -> None:
+        self._owner.connected = False
+        self._engine._browser = self._successor  # type: ignore[assignment]
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TargetClosedError(), Exception(_DRIVER_GONE)],
+    ids=["target-closed", "driver-gone"],
+)
+async def test_a_leftover_page_never_discards_the_current_browser(
+    settings: Settings, error: BaseException
+) -> None:
+    # Round 4 F2: `_mark_dead()` closed whatever `self._browser` held by then, so a
+    # page left over from an old browser killed the freshly relaunched healthy one.
+    browser = PlaywrightBrowser(settings)
+    old = _BrowserThatDropsMidPage(_Context(_Page(error)))
+    new = _Browser(_Context(_Page(error)))
+    old._context._page = _PageOfAReplacedBrowser(error, owner=old, engine=browser, successor=new)
+    browser._browser = old  # type: ignore[assignment]
+    browser._playwright = _Driver()  # type: ignore[assignment]
+
+    with pytest.raises(BrowserError):
+        await browser.fetch("https://maps.example/")
+
+    assert new.closed is False
+    assert browser._browser is new
+    assert browser.health_snapshot()["state"] == "running"
+
+
+class _HungBrowser(_Browser):
+    """A browser whose driver has hung: closing it never returns."""
+
+    async def close(self) -> None:
+        self.closed = True
+        await asyncio.Event().wait()
+
+
+class _HungDriver(_Driver):
+    async def stop(self) -> None:
+        await asyncio.Event().wait()
+
+
+async def test_a_hung_driver_never_holds_the_launch_lock(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Round 4 review: `_retire` holds the launch lock while it closes the dead
+    # browser. On a hung driver an unbounded close kept that lock forever, so every
+    # other scrape blocked in `_ensure_browser` until the process restarted.
+    monkeypatch.setattr(playwright_browser, "_DISCARD_TIMEOUT_S", 0.05)
+    browser = PlaywrightBrowser(settings)
+    hung = _HungBrowser(_Context(_Page(Exception(_DRIVER_GONE))))
+    browser._browser = hung  # type: ignore[assignment]
+    browser._playwright = _HungDriver()  # type: ignore[assignment]
+
+    with pytest.raises(BrowserError):
+        await asyncio.wait_for(browser.fetch("https://maps.example/"), timeout=5)
+
+    assert hung.closed is True  # the close was attempted
+    assert browser._launch_lock.locked() is False
     assert browser._browser is None
     assert browser.health_snapshot()["state"] == "crashed"

@@ -911,7 +911,8 @@ class SearchRunner:
         search avoids counting a business found in two adjacent areas twice.
 
         A single-area search (`sweep` None) also isolates providers: one provider's
-        error (no results, a failed request, an anti-bot wall) never stops the
+        error (no results, a failed request, an anti-bot wall, an unexpected bug
+        recorded as INTERNAL_ERROR) never stops the
         providers after it. If none got through, the error propagates for the
         caller to map (the error `_rank_errors` picks, else `NoResultsError`); if
         some did and others failed, `_ProvidersPartlyFailed` says which, so the job
@@ -965,6 +966,23 @@ class SearchRunner:
                     if failed is not None:
                         failed.append((provider, exc))
                     # Leads streamed before the failure are real and already queued.
+                    delivered = delivered or enqueued.value > 0
+                    continue
+                except Exception:
+                    # A bug in one provider is that provider's failure, like any
+                    # other: the providers after it still run, leads it already
+                    # queued still count, and the job's message keeps the others'
+                    # notes (an unclaimed client scrape's side-panel hint).
+                    if job.job_id in self._cancelled:
+                        return True
+                    logger.exception(
+                        "A provider failed unexpectedly; trying the next one.",
+                        extra={"provider": provider.value},
+                    )
+                    internal = AppError("An unexpected error occurred during the search.")
+                    errors.append((provider, internal))
+                    if failed is not None:
+                        failed.append((provider, internal))
                     delivered = delivered or enqueued.value > 0
                     continue
                 if cancelled:
@@ -1040,7 +1058,9 @@ class SearchRunner:
                 internal = AppError("An unexpected error occurred during the search.")
                 failures.append(internal)
                 if sweep.first_error is None:
-                    sweep.first_error = internal
+                    # Recorded, not kept: `internal` gains a traceback once the area
+                    # re-raises it, which would pin the area's frames for the job.
+                    sweep.first_error = _RecordedFailure(internal)
                 continue
             succeeded = True
             sweep.covered = True
